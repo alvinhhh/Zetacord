@@ -19,7 +19,7 @@ The selected panel's member limit counts all currently existing tracked panel ti
 
 Tickets use a numeric owner topic and explicit private overwrites for the member, the routed support role and the bot, with @everyone denied View Channel. Discord administrators can access channels through their normal permission bypass. Answers are posted only inside the new private ticket. They are not saved in panel configuration, pending form rows or public panel messages, and are not echoed in the ephemeral response. Closing saves the existing transcript, which includes the private answer post, in the configured ticket logs before deleting the channel. Configure that logs channel for the intended staff audience.
 
-If the initial ticket message fails, the private channel stays tracked and counts toward the limit; staff can still manage and close it. If saving the routing record fails, the bot attempts to remove the empty channel before posting answers. Manual channel deletion stops that channel from counting toward limits. Disabling or updating a panel does not change existing ticket permissions or its original support-role routing.
+If the initial message fails, the bot attempts to delete the new private channel so the member can submit a new form. If deletion fails, the tracked channel stays available for staff recovery. If saving the routing record fails, the bot attempts to remove the empty channel before posting answers. Manual channel deletion stops that channel from counting toward limits. Disabling or updating a panel does not change existing ticket permissions or its original support-role routing.
 
 ## Storage and ticket controls
 

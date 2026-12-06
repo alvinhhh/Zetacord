@@ -43,20 +43,26 @@ function buildClient(config, stateFile) {
   return client;
 }
 
-function shutdownOnSignal(client, host = process) {
+function shutdownOnSignal(client, host = process, deadlineMs = 12_000) {
   let closing;
   const off = () => {
     host.off('SIGTERM', stop);
     host.off('SIGINT', stop);
   };
   function stop() {
-    closing ??= client
+    if (closing) return closing;
+    const deadline = setTimeout(() => {
+      console.error('Zetacord shutdown timed out while draining pending work.');
+      host.exit(1);
+    }, deadlineMs);
+    deadline.unref();
+    closing = client
       .destroy()
       .catch(() => {
         console.error('Zetacord shutdown failed.');
         host.exitCode = 1;
       })
-      .finally(off);
+      .finally(() => { clearTimeout(deadline); off(); });
     return closing;
   }
   host.on('SIGTERM', stop);

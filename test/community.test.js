@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { Collection, MessageFlags } = require('discord.js');
+const { Collection, MessageFlags, PermissionFlagsBits: P, PermissionsBitField, ChannelType } = require('discord.js');
 const general = require('../src/general');
 const reports = require('../src/reports');
 const { handleInteraction, audit, welcome } = require('../src/events');
@@ -94,12 +94,25 @@ test('without a verification channel new members receive the configured role', a
 
 test('message audit bounds content and skips events without an author', async () => {
   const posts = [];
-  const log = { isSendable: () => true, send: p => posts.push(p.embeds[0].toJSON()) };
-  const msg = { guild: { channels: { cache: new Map([['logs', log]]) } }, channelId: 'source',
+  const everyone = { id: guild.id, permissions: new PermissionsBitField() };
+  const publicSource = { guildId: guild.id, type: ChannelType.GuildText, permissionsFor: () => new PermissionsBitField([P.ViewChannel,P.ReadMessageHistory]) };
+  const log = { guildId: guild.id, permissionOverwrites: {cache: new Map()}, permissionsFor: () => new PermissionsBitField(),
+    isSendable: () => true, send: p => posts.push(p.embeds[0].toJSON()) };
+  const testGuild = { ...guild, members: { me: {id:'bot'} }, roles: { everyone, fetch: async () => new Map([[everyone.id,everyone]]) },
+    channels: { fetch: async id => id === 'source' ? publicSource : log } };
+  const msg = { guild: testGuild, channelId: 'source',
     author: { tag: 'Tester', id: '10' }, content: 'x'.repeat(1900), attachments: new Map() };
   const ctx = { config: { ...config, channel: { logs: 'logs' } } };
   await audit(msg, { ...msg, content: 'edited' }, ctx);
   await audit({ ...msg, author: null }, null, ctx);
+  publicSource.permissionsFor = () => new PermissionsBitField();
+  await audit(msg, null, ctx);
+  publicSource.permissionsFor = () => new PermissionsBitField([P.ViewChannel, P.ReadMessageHistory]);
+  publicSource.parentId = 'ticket-category';
+  await audit(msg, null, { config: { ...ctx.config, category: { tickets: 'ticket-category' } } });
+  publicSource.parentId = null;
+  log.permissionsFor = () => new PermissionsBitField(P.ViewChannel);
+  await assert.rejects(audit(msg, null, ctx), /restricted to staff/);
   assert.equal(posts.length, 1);
   assert.equal(posts[0].fields.at(-2).value.length, 1024);
   assert.equal(posts[0].fields.at(-1).value, 'edited');
@@ -108,4 +121,16 @@ test('message audit bounds content and skips events without an author', async ()
 test('setup checks credentials and rejects rounded numeric Discord IDs', () => {
   assert.throws(() => requireSettings(config), /DISCORD_TOKEN/);
   assert.throws(() => loadConfig({ DISCORD_GUILD_ID: '123' }), /server.id/);
+});
+
+test('the welcome message still arrives when Discord refuses the initial member role', async t => {
+  t.mock.method(console, 'error', () => {});
+  const posts = [];
+  const channel = { isSendable: () => true, send: async payload => posts.push(payload) };
+  const member = { id: 'joining', displayAvatarURL: () => 'https://example.com/avatar.png',
+    guild: { ...guild, channels: {cache: new Map([['welcome', channel]])} },
+    roles: { add: async () => { throw Object.assign(Error(), {code:50013}); } } };
+  await welcome(member, { config: {...config, role: {member:'member'}, channel: {welcome:'welcome'}} });
+  assert.equal(posts.length, 1);
+  assert.match(posts[0].embeds[0].toJSON().description, /joined/);
 });

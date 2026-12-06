@@ -1,6 +1,6 @@
 'use strict';
 
-const { EmbedBuilder, PermissionFlagsBits: P, MessageFlags, ChannelType } = require('discord.js');
+const { EmbedBuilder, PermissionFlagsBits: P, MessageFlags, ChannelType, OverwriteType } = require('discord.js');
 
 function fail(message) {
   const error = new Error(message);
@@ -42,10 +42,10 @@ async function botMember(guild) {
   return guild.members.me || guild.members.fetchMe();
 }
 
-async function channel(interaction, context, id, { actorPermission, attachments = false, actorAccess = true } = {}) {
+async function channel(interaction, context, id, { actorPermission, attachments = false, actorAccess = true, force = false } = {}) {
   const guild = inGuild(interaction, context);
   if (!id) fail('The channel is not configured.');
-  const target = await guild.channels.fetch(id);
+  const target = await guild.channels.fetch(id, { force });
   if (!target || target.guildId !== guild.id || ![ChannelType.GuildText, ChannelType.GuildAnnouncement].includes(target.type)) {
     fail('Select a text channel in this server.');
   }
@@ -60,9 +60,36 @@ async function channel(interaction, context, id, { actorPermission, attachments 
   return target;
 }
 
-async function member(guild, id) {
-  const target = await guild.members.fetch(id);
+async function member(guild, id, { force = false } = {}) {
+  let target;
+  try { target = await guild.members.fetch(force ? { user: id, force: true } : id); }
+  catch (error) { if (error.code === 10007) fail('That member is not in this server.'); throw error; }
   if (!target) fail('That member is not in this server.');
+  return target;
+}
+
+async function assertStaffAudience(guild, target, botId, supportRoleIds = [], staffPermissions = [P.Administrator, P.MoveMembers]) {
+  const roles = await guild.roles.fetch();
+  const everyone = roles.get(guild.id);
+  const supportIds = new Set(supportRoleIds);
+  const privileged = subject => staffPermissions.some(permission => subject.permissions?.has(permission));
+  const staffRole = role => role.tags?.botId === botId || supportIds.has(role.id) || privileged(role);
+  const unsafe = () => fail('The destination channel must be restricted to staff.');
+  if (!everyone || !target.permissionOverwrites?.cache || target.permissionsFor(everyone)?.has(P.ViewChannel) !== false) unsafe();
+  for (const role of roles.values()) {
+    if (role.id !== guild.id && !staffRole(role) && target.permissionsFor(role)?.has(P.ViewChannel) !== false) unsafe();
+  }
+  for (const overwrite of target.permissionOverwrites.cache.values()) {
+    if (!overwrite.allow.has(P.ViewChannel)) continue;
+    if (overwrite.type === OverwriteType.Role) {
+      const role = roles.get(overwrite.id);
+      if (!role || role.id === guild.id || !staffRole(role)) unsafe();
+    } else if (overwrite.type === OverwriteType.Member) {
+      const subject = await guild.members.fetch({ user: overwrite.id, force: true });
+      if (!subject || !(subject.id === botId || subject.id === guild.ownerId || privileged(subject) ||
+          subject.roles?.cache?.some(role => supportIds.has(role.id)))) unsafe();
+    } else unsafe();
+  }
   return target;
 }
 
@@ -123,4 +150,4 @@ async function selfRole(guild, context, key) {
   return role;
 }
 
-module.exports = { P, fail, inGuild, has, permitted, embed, reply, botMember, channel, member, roleChange, selfRole };
+module.exports = { P, fail, inGuild, has, permitted, embed, reply, botMember, channel, member, assertStaffAudience, roleChange, selfRole };

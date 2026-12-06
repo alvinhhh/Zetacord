@@ -1,10 +1,14 @@
-const { EmbedBuilder, Events, MessageFlags } = require('discord.js');
+const { EmbedBuilder, Events, MessageFlags, PermissionFlagsBits: P } = require('discord.js');
+const { publicChannel } = require('./server-management/common');
+const { assertStaffAudience } = require('./administration/common');
+const { replyPrivately } = require('./interaction-error');
 const { handleMessage } = require('./general');
 
 async function welcome(member, { config, db }) {
   const channel = member.guild.channels.cache.get(config.channel.welcome);
   if (config.role.member && !config.channel.verification) {
-    await member.roles.add(config.role.member, 'New server member');
+    try { await member.roles.add(config.role.member, 'New server member'); }
+    catch (error) { logError('Welcome role', error); }
   }
   if (!channel?.isSendable()) return;
   const embed = new EmbedBuilder()
@@ -29,11 +33,25 @@ function messageText(message) {
   );
 }
 
-async function audit(before, after, { config }) {
+async function auditDestination(guild, channelId, { config, db }) {
+  if (!config.channel.logs || !channelId || channelId === config.channel.logs) return;
+  if (db?.prepare('SELECT 1 FROM ticket_panel_channels WHERE guild_id=? AND channel_id=?').get(guild.id, channelId)) return;
+  const source = await guild.channels.fetch(channelId, { force: true });
+  if (!source || (config.category?.tickets && source.parentId === config.category.tickets) || !publicChannel(source, guild)) return;
+  const log = await guild.channels.fetch(config.channel.logs, { force: true });
+  if (!log?.isSendable() || log.guildId !== guild.id) return;
+  await assertStaffAudience(guild, log, guild.members.me.id, [config.role?.support], [
+    P.Administrator, P.MoveMembers, P.ManageGuild, P.ModerateMembers, P.BanMembers, P.KickMembers,
+  ]);
+  return log;
+}
+
+async function audit(before, after, context) {
+  const { config } = context;
   if (!before.author || before.author.bot || before.channelId === config.channel.logs) return;
   if (after && before.content === after.content) return;
-  const channel = before.guild.channels.cache.get(config.channel.logs);
-  if (!channel?.isSendable()) return;
+  const channel = await auditDestination(before.guild, before.channelId, context);
+  if (!channel) return;
   const embed = new EmbedBuilder()
     .setColor(config.client.color)
     .setTitle(after ? 'Message edited' : 'Message deleted')
@@ -77,16 +95,13 @@ async function handleInteraction(i, context) {
       flags: MessageFlags.Ephemeral,
     });
   } catch (error) {
-    if (!error.expose) logError('Interaction', error);
+    if (!error?.expose) logError('Interaction', error);
     let content = 'Zetacord could not finish this action. Check the current state before trying again.';
-    if (error.code === 50013 || error.code === 50001)
+    if (error?.code === 50013 || error?.code === 50001)
       content = 'Zetacord lacks access. Check its channel permissions and role position.';
-    if (error.code === 50007) content = 'Discord could not deliver the direct message.';
-    if (error.expose === true) content = error.message;
-    const payload = { content, flags: MessageFlags.Ephemeral };
-    if (i.deferred && !i.replied && i.ephemeral) return i.editReply({ content });
-    if (i.replied || i.deferred) return i.followUp(payload);
-    await i.reply(payload);
+    if (error?.code === 50007) content = 'Discord could not deliver the direct message.';
+    if (error?.expose === true) content = error.message;
+    return replyPrivately(i, content);
   }
 }
 
@@ -150,7 +165,7 @@ function attach(client, context) {
         const resource = await feature.ready?.(client, context);
         if (resource?.stop) cleanups.push(() => resource.stop());
       } catch (error) {
-        if (error.startupMessage) console.error(error.startupMessage);
+        if (error?.startupMessage) console.error(error.startupMessage);
         else logError('Startup', error);
       }
     }
@@ -223,6 +238,11 @@ function attach(client, context) {
       await run('messageDelete', [m]);
       await audit(m, null, context);
     }
+  });
+  on(Events.MessageBulkDelete, async (messages, source) => {
+    if (!home(source?.guildId) || !messages.size) return;
+    const channel = await auditDestination(source.guild, source.id, context);
+    if (channel) await channel.send({ content: `${messages.size} messages deleted in <#${source.id}>.`, allowedMentions: { parse: [] } });
   });
   on(Events.MessageUpdate, async (m, n) => {
     if (home(m.guildId)) {

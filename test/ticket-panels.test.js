@@ -18,14 +18,17 @@ function fixture(t) {
   const bot = { id: ids.bot, user: { id: ids.bot, bot: true }, permissions: all };
   const other = { id: ids.other, user: { id: ids.other }, permissions: all };
   const members = new Collection([[actor.id, actor], [bot.id, bot], [other.id, other]]);
-  const roles = new Collection([[ids.support, { id: ids.support }], [ids.legacySupport, { id: ids.legacySupport }]]);
-  const guild = { id: ids.guild, roles: { async fetch(id) { events.push(['roles-fetch', id]); return id ? roles.get(id) : roles; } },
+  const everyone = { id: ids.guild, permissions: new PermissionsBitField(P.ViewChannel) };
+  const roles = new Collection([[ids.guild, everyone], [ids.support, { id: ids.support, permissions: new PermissionsBitField() }],
+    [ids.legacySupport, { id: ids.legacySupport, permissions: new PermissionsBitField() }]]);
+  const guild = { id: ids.guild, roles: { everyone, async fetch(id) { events.push(['roles-fetch', id]); return id ? roles.get(id) : roles; } },
     members: { me: bot, async fetch(value) { events.push(['member-fetch', value]); return members.get(typeof value === 'string' ? value : value.user); } } };
   const channels = new Collection();
   function makeChannel(id, type = ChannelType.GuildText) {
     const messages = new Collection();
-    const target = { id, type, guild, guildId: guild.id, name: 'ticket-member', permissionsFor: () => all,
-      permissionOverwrites: { async edit(...args) { events.push(['overwrite', ...args]); } },
+    const target = { id, type, guild, guildId: guild.id, name: 'ticket-member',
+      permissionsFor: who => who.id === guild.id ? new PermissionsBitField() : all,
+      permissionOverwrites: { cache: new Collection(), async edit(...args) { events.push(['overwrite', ...args]); } },
       async send(payload) {
         events.push(['send', id, payload]); const messageId = String(++serial);
         const post = { id: messageId, author: bot.user, createdTimestamp: Date.now(), content: payload.content || '', embeds: payload.embeds || [], attachments: new Collection(),
@@ -204,6 +207,8 @@ test('removing a panel retains routed staff controls, original support role and 
   assert.equal(f.db.prepare('SELECT enabled FROM ticket_panels').get().enabled, 0);
   assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM ticket_panel_channels').get().n, 1);
   const i = f.interaction(); i.channel = target; i.channelId = target.id;
+  const logs = f.channels.get(ids.logs);
+  logs.permissionOverwrites.cache.set(ids.support, { id: ids.support, type: 0, allow: new PermissionsBitField(P.ViewChannel) });
   f.values.subcommand = 'stafflock'; f.values.reason = 'Review';
   await tickets.commands[0].execute(i, f.c);
   assert.equal(f.events.find(event => event[0] === 'overwrite')[1], ids.support);
@@ -215,6 +220,96 @@ test('removing a panel retains routed staff controls, original support role and 
   assert.match(log[2].files[0].attachment.toString(), /Private account details/);
   assert.ok(f.events.findIndex(event => event === log) < f.events.findIndex(event => event[0] === 'delete'));
   assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM ticket_panel_channels').get().n, 0);
+});
+
+test('tracked tickets reject changed numeric owners even after moving to the legacy category', async t => {
+  const f = fixture(t); await f.setup(); const button = await f.publish(); await panels.component(button, f.c);
+  const tracked = f.db.prepare('SELECT * FROM ticket_panel_channels').get(); const target = f.channels.get(tracked.channel_id);
+  target.parentId = ids.legacyCategory; target.topic = ids.other;
+  target.permissionOverwrites.cache.set(ids.other, { id: ids.other, type: 1, allow: new PermissionsBitField(P.ViewChannel) });
+  const i = f.interaction(); i.channel = target; i.channelId = target.id; f.values.reason = 'Resolved'; f.values.name = 'review';
+  for (const action of ['rename', 'close']) {
+    f.values.subcommand = action;
+    await assert.rejects(tickets.commands[0].execute(i, f.c), /ticket channel/);
+  }
+  assert.equal(f.events.filter(event => event[0] === 'delete' || event[0] === 'rename').length, 0);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM ticket_panel_channels').get().n, 1);
+});
+
+test('receipt status failures after deletion still remove routing and confirm closure', async t => {
+  const f = fixture(t); await f.setup(); const button = await f.publish(); await panels.component(button, f.c);
+  const tracked = f.db.prepare('SELECT * FROM ticket_panel_channels').get(); const target = f.channels.get(tracked.channel_id);
+  f.channels.get(ids.logs).send = async payload => {
+    f.events.push(['send', ids.logs, payload]); return { async edit() { throw new Error('Edit failed'); } };
+  };
+  const i = f.interaction(); i.channel = target; i.channelId = target.id;
+  f.values.subcommand = 'close'; f.values.reason = 'Resolved'; await tickets.commands[0].execute(i, f.c);
+  assert.equal(f.channels.has(target.id), false);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM ticket_panel_channels').get().n, 0);
+  assert.match(f.events.at(-1)[1].content, /Ticket closed\. Transcript saved\..*status could not be updated/);
+});
+
+test('routing cleanup failures after deletion still update the receipt and truthfully confirm closure', async t => {
+  for (const statusFailure of [false, true]) {
+    const f = fixture(t); await f.setup(); const button = await f.publish(); await panels.component(button, f.c);
+    const tracked = f.db.prepare('SELECT * FROM ticket_panel_channels').get(); const target = f.channels.get(tracked.channel_id);
+    const prepare = f.db.prepare.bind(f.db);
+    f.c.db = { prepare(sql) {
+      if (sql.startsWith('DELETE FROM ticket_panel_channels')) throw new Error('Private SQLite cleanup detail');
+      return prepare(sql);
+    } };
+    let receiptEdits = 0;
+    f.channels.get(ids.logs).send = async payload => {
+      f.events.push(['send', ids.logs, payload]); return { async edit(value) {
+        receiptEdits++; f.events.push(['receipt-edit', value]); if (statusFailure) throw new Error('Edit failed');
+      } };
+    };
+    const i = f.interaction(); i.channel = target; i.channelId = target.id;
+    f.values.subcommand = 'close'; f.values.reason = 'Resolved'; await tickets.commands[0].execute(i, f.c);
+    assert.equal(f.channels.has(target.id), false);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM ticket_panel_channels').get().n, 1);
+    assert.equal(receiptEdits, 1);
+    assert.equal(f.events.find(event => event[0] === 'receipt-edit')[1].embeds[0].toJSON().title, 'Ticket Closed');
+    const confirmation = f.events.at(-1)[1].content;
+    assert.match(confirmation, /Ticket closed\. Transcript saved\. Ticket routing cleanup could not be completed\./);
+    assert.equal(confirmation.includes('transcript status could not be updated'), statusFailure);
+    assert.doesNotMatch(confirmation, /Private SQLite/);
+    assert.equal(i.deferred, true);
+  }
+});
+
+test('failed routed introductions remove the empty ticket and allow the member to retry', async t => {
+  const f = fixture(t); await f.setup(['Question']); const button = await f.publish(); await panels.component(button, f.c);
+  const modal = f.events.filter(event => event[0] === 'modal').at(-1)[1];
+  const create = f.guild.channels.create;
+  f.guild.channels.create = async payload => {
+    const target = await create(payload); target.send = async () => { throw new Error('Post failed'); }; return target;
+  };
+  await assert.rejects(panels.component(f.submitted(modal), f.c), /empty ticket was removed.*Try opening/);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM ticket_panel_channels').get().n, 0);
+  const removed = f.events.find(event => event[0] === 'delete')[1]; assert.equal(f.channels.has(removed), false);
+  f.guild.channels.create = create;
+  await panels.component(button, f.c); const retry = f.events.filter(event => event[0] === 'modal').at(-1)[1];
+  await panels.component(f.submitted(retry, 'Retried account details'), f.c);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM ticket_panel_channels').get().n, 1);
+  const newTicket = f.db.prepare('SELECT channel_id FROM ticket_panel_channels').get().channel_id;
+  const intro = f.events.find(event => event[0] === 'send' && event[1] === newTicket)[2];
+  assert.match(intro.embeds[0].toJSON().fields[0].value, /Retried account details/);
+});
+
+test('failed introduction cleanup retains routing and reports that answers were not posted', async t => {
+  const f = fixture(t); await f.setup(['Question']); const button = await f.publish(); await panels.component(button, f.c);
+  const modal = f.events.filter(event => event[0] === 'modal').at(-1)[1];
+  const create = f.guild.channels.create;
+  f.guild.channels.create = async payload => {
+    const target = await create(payload);
+    target.send = async () => { throw new Error('Post failed'); };
+    target.delete = async () => { throw new Error('Delete failed'); }; return target;
+  };
+  await assert.rejects(panels.component(f.submitted(modal), f.c), /answers could not be posted.*retained; contact staff/);
+  const retained = f.db.prepare('SELECT channel_id FROM ticket_panel_channels').get().channel_id;
+  assert.equal(f.channels.has(retained), true);
+  assert.doesNotMatch(f.events.filter(event => event[0] === 'reply').at(-1)?.[1]?.content || '', /Ticket created/);
 });
 
 test('removed or reconfigured routing is rechecked before submission and invalid answers never create channels', async t => {

@@ -1,8 +1,8 @@
 'use strict';
 
 const { SlashCommandBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelType,
-  MessageFlags, AttachmentBuilder, ModalBuilder, TextInputBuilder, TextInputStyle } = require('discord.js');
-const { P, fail, inGuild, permitted, embed, reply, botMember, channel, member } = require('./administration/common');
+  MessageFlags, AttachmentBuilder, ModalBuilder, TextInputBuilder, TextInputStyle, OverwriteType } = require('discord.js');
+const { P, fail, inGuild, permitted, embed, reply, botMember, channel, member, assertStaffAudience } = require('./administration/common');
 
 const types = {
   general: { label: 'General Support', prefix: 'ticket', emoji: '📋', format: 'Minecraft Username:\nQuestion:' },
@@ -29,8 +29,12 @@ function ticketChannel(i, c) {
   const tracked = target && trackedTicket(c, guild.id, target.id);
   const routed = tracked && tracked.owner_id === target.topic;
   const legacy = c.config.category?.tickets && target?.parentId === c.config.category.tickets;
+  const ownerOverwrite = target?.permissionOverwrites?.cache?.get(target.topic);
+  const privateLegacy = ownerOverwrite?.type === OverwriteType.Member && ownerOverwrite.allow.has(P.ViewChannel) &&
+    guild.roles.everyone && target.permissionsFor(guild.roles.everyone)?.has(P.ViewChannel) === false;
   if (target?.guildId !== guild.id || target.type !== ChannelType.GuildText ||
-      (!legacy && !routed) || !/^\d{17,20}$/.test(target.topic || '')) {
+      Object.values(c.config.channel || {}).includes(target.id) || (tracked ? !routed : !legacy || !privateLegacy) ||
+      !/^\d{17,20}$/.test(target.topic || '')) {
     fail('Use this command in a ticket channel in the configured tickets category.');
   }
   if (!target.permissionsFor(i.member)?.has([P.ViewChannel, P.SendMessages])) fail('You cannot manage this ticket channel.');
@@ -45,7 +49,7 @@ async function botCanManage(target) {
 }
 
 async function createTicket(guild, user, c, kind, routing) {
-  if (!routing && !types[kind]) fail('Select a valid ticket type.');
+  if (!routing && !Object.hasOwn(types, kind)) fail('Select a valid ticket type.');
   return locked(`open:${guild.id}:${user.id}`, async () => {
     const owner = await member(guild, user.id);
     const categoryId = routing?.categoryId || c.config.category?.tickets;
@@ -94,14 +98,21 @@ async function createTicket(guild, user, c, kind, routing) {
         throw error;
       }
     }
-    // If the initial post fails, retain the private ticket; the next open points to it.
     const introduction = embed(c).setTitle(type.label).setTimestamp();
     if (routing?.answers.length) introduction.addFields(routing.answers.map(answer => ({ name: answer.label, value: answer.value })));
     if (!routing) introduction.setDescription('Describe the issue below.').addFields({ name: 'Format', value: type.format });
-    await target.send({ content: `<@${owner.id}> <@&${support.id}>`, allowedMentions: { users: [owner.id], roles: [support.id] },
-      embeds: [introduction],
-      components: [new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`zeta:ticket:close:${target.id}`)
-        .setLabel('Close ticket').setStyle(ButtonStyle.Danger))] });
+    try {
+      await target.send({ content: `<@${owner.id}> <@&${support.id}>`, allowedMentions: { users: [owner.id], roles: [support.id] },
+        embeds: [introduction],
+        components: [new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`zeta:ticket:close:${target.id}`)
+          .setLabel('Close ticket').setStyle(ButtonStyle.Danger))] });
+    } catch (error) {
+      if (!routing) throw error;
+      try { await target.delete('Ticket answers could not be posted.'); }
+      catch { fail(`The answers could not be posted. Ticket <#${target.id}> was retained; contact staff before trying again.`); }
+      c.db.prepare('DELETE FROM ticket_panel_channels WHERE guild_id=? AND channel_id=?').run(guild.id, target.id);
+      fail('The answers could not be posted. The empty ticket was removed. Try opening the ticket again.');
+    }
     return `Ticket created: <#${target.id}>.`;
   });
 }
@@ -111,11 +122,13 @@ async function transcript(target) {
   let before;
   let count = 0;
   let bytes = 0;
+  let latest = null;
   // Bound the upload to fit a standard Discord attachment. Never delete on truncation.
   while (true) {
     const page = await target.messages.fetch({ limit: 100, ...(before ? { before } : {}) });
     if (!page.size) break;
     const ordered = [...page.values()].sort((a, b) => a.id === b.id ? 0 : BigInt(a.id) > BigInt(b.id) ? 1 : -1);
+    if (!before) latest = ordered.at(-1).id;
     const lines = ordered.map(message => {
       const attachments = [...(message.attachments?.values() || [])].map(file => `Attachment: ${file.name || 'file'} ${file.url}`).join('\n');
       const embeds = (message.embeds || []).map(value => JSON.stringify(value.toJSON ? value.toJSON() : value)).join('\n');
@@ -131,7 +144,39 @@ async function transcript(target) {
     before = next;
     if (page.size < 100) break;
   }
-  return Buffer.from(`Ticket: ${target.name} (${target.id})\nOwner: ${target.topic}\nMessages: ${count}\n\n${pages.join('\n')}`);
+  return { latest, body: Buffer.from(`Ticket: ${target.name} (${target.id})\nOwner: ${target.topic}\nMessages: ${count}\n\n${pages.join('\n')}`) };
+}
+
+function staffMember(subject, guild, bot, supportIds) {
+  return subject.id === bot.id || subject.id === guild.ownerId || subject.permissions?.has(P.Administrator) ||
+    subject.permissions?.has(P.MoveMembers) || subject.roles?.cache?.some(role => supportIds.has(role.id));
+}
+
+async function transcriptChannel(i, c, target) {
+  const guild = i.guild;
+  const logs = await channel(i, c, c.config.channel?.ticketlogs, { attachments: true, actorAccess: false, force: true });
+  if (logs.id === target.id) fail('Ticket logs must be sent to a different channel.');
+  const supportIds = new Set([c.config.role?.support, trackedTicket(c, guild.id, target.id)?.support_role_id].filter(Boolean));
+  const bot = await botMember(guild);
+  await assertStaffAudience(guild, logs, bot.id, supportIds);
+  return logs;
+}
+
+async function unchangedTranscript(target, latest) {
+  const current = await target.messages.fetch({ limit: 1, cache: false });
+  return (current.first()?.id || null) === latest;
+}
+
+async function revalidateClosure(i, c, target, ownerId) {
+  await i.guild.roles.fetch();
+  const actor = await member(i.guild, i.user.id, { force: true });
+  const current = await i.guild.channels.fetch(target.id, { force: true });
+  const authorization = { guild: i.guild, user: i.user, member: actor, channel: current };
+  permitted(authorization, c, P.MoveMembers);
+  const ticket = ticketChannel(authorization, c);
+  if (ticket.id !== target.id || ticket.topic !== ownerId) fail('The ticket owner changed during closure. Close the ticket again after reviewing it.');
+  await botCanManage(ticket);
+  return ticket;
 }
 
 async function closeTicket(i, c, reason) {
@@ -139,28 +184,45 @@ async function closeTicket(i, c, reason) {
   reason = reason.trim();
   if (!reason || reason.length > 1000) fail('Enter a close reason of 1 to 1000 characters.');
   const target = ticketChannel(i, c);
+  const ownerId = target.topic;
   await locked(`channel:${target.id}`, async () => {
     await i.deferReply({ flags: MessageFlags.Ephemeral });
     await botCanManage(target);
-    const logs = await channel(i, c, c.config.channel?.ticketlogs, { attachments: true, actorAccess: false });
-    if (logs.id === target.id) fail('Ticket logs must be sent to a different channel.');
-    const file = new AttachmentBuilder(await transcript(target), { name: `ticket-${target.id}.txt` });
+    const snapshot = await transcript(target);
+    if (!await unchangedTranscript(target, snapshot.latest)) fail('New messages arrived during the transcript export. The ticket was retained. Close it again to include them.');
+    const logs = await transcriptChannel(i, c, target);
+    const file = new AttachmentBuilder(snapshot.body, { name: `ticket-${target.id}.txt` });
     const record = embed(c).setTitle('Ticket Closure Requested').addFields(
       { name: 'Ticket owner', value: `<@${target.topic}>`, inline: true },
       { name: 'Ticket', value: `${target.name} (${target.id})`, inline: true },
       { name: 'Closed by', value: `<@${i.user.id}>`, inline: true },
       { name: 'Reason', value: reason },
     ).setTimestamp();
+    await revalidateClosure(i, c, target, ownerId);
     // Await durable Discord delivery before deleting any ticket messages.
     const receipt = await logs.send({ embeds: [record], files: [file], allowedMentions: noMentions });
-    try { await target.delete(`Ticket closed by ${i.user.tag}: ${reason}`.slice(0, 512)); }
+    let current;
+    let retainedTitle = 'Ticket Retained · Transcript Requires Refresh';
+    try {
+      if (!await unchangedTranscript(target, snapshot.latest)) fail('New messages arrived during the transcript upload. The ticket was retained. Close it again to include them.');
+      retainedTitle = 'Ticket Closure Not Completed';
+      current = await revalidateClosure(i, c, target, ownerId);
+    } catch (error) {
+      await receipt.edit({ embeds: [record.setTitle(retainedTitle)], allowedMentions: noMentions }).catch(() => {});
+      throw error;
+    }
+    try { await current.delete(`Ticket closed by ${i.user.tag}: ${reason}`.slice(0, 512)); }
     catch (error) {
       await receipt.edit({ embeds: [record.setTitle('Ticket Retained · Deletion Failed')], allowedMentions: noMentions }).catch(() => {});
       throw error;
     }
-    await receipt.edit({ embeds: [record.setTitle('Ticket Closed')], allowedMentions: noMentions });
-    if (trackedTicket(c, i.guild.id, target.id)) c.db.prepare('DELETE FROM ticket_panel_channels WHERE guild_id=? AND channel_id=?').run(i.guild.id, target.id);
-    await reply(i, 'Ticket closed. Transcript saved.');
+    const warnings = [];
+    try {
+      if (trackedTicket(c, i.guild.id, target.id)) c.db.prepare('DELETE FROM ticket_panel_channels WHERE guild_id=? AND channel_id=?').run(i.guild.id, target.id);
+    } catch { warnings.push('Ticket routing cleanup could not be completed.'); }
+    try { await receipt.edit({ embeds: [record.setTitle('Ticket Closed')], allowedMentions: noMentions }); }
+    catch { warnings.push('The transcript status could not be updated.'); }
+    await reply(i, ['Ticket closed. Transcript saved.', ...warnings].join(' '));
   });
 }
 
@@ -198,6 +260,7 @@ const commands = [{ data, execute: async (i, c) => {
     if (action === 'add' || action === 'remove') {
       const subject = await member(guild, i.options.getUser('user', true).id);
       if (subject.id === c.client.user.id) fail('The bot must retain access to the ticket.');
+      if (action === 'remove' && subject.id === target.topic) fail('The ticket owner must retain access to the ticket.');
       await target.permissionOverwrites.edit(subject.id, { ViewChannel: action === 'add', SendMessages: action === 'add', ReadMessageHistory: action === 'add' }, { reason: reason.slice(0, 512) });
       description = `${action === 'add' ? 'Added' : 'Removed'} <@${subject.id}> ${action === 'add' ? 'to' : 'from'} this ticket.`;
     } else if (action === 'rename') {
@@ -210,6 +273,15 @@ const commands = [{ data, execute: async (i, c) => {
       const support = supportId && await guild.roles.fetch(supportId);
       if (!support || support.id === guild.id) fail('Configure a support role other than @everyone.');
       await target.permissionOverwrites.edit(support.id, { ViewChannel: false, SendMessages: false }, { reason: reason.slice(0, 512) });
+      const bot = await botMember(guild);
+      for (const overwrite of target.permissionOverwrites.cache.values()) {
+        if (overwrite.type !== OverwriteType.Member || !overwrite.allow.has(P.ViewChannel) ||
+            [target.topic, bot.id].includes(overwrite.id)) continue;
+        const subject = await guild.members.fetch({ user: overwrite.id, force: true });
+        if (subject && staffMember(subject, guild, bot, new Set([support.id]))) {
+          await target.permissionOverwrites.edit(subject.id, { ViewChannel: false, SendMessages: false }, { reason: reason.slice(0, 512) });
+        }
+      }
       description = 'Support role access removed from this ticket.';
     } else fail('Unknown ticket action.');
     await target.send({ embeds: [embed(c).setDescription(description).addFields({ name: 'Changed by', value: `<@${i.user.id}>` },
@@ -233,7 +305,7 @@ async function component(i, c) {
   const [, , action, value, extra] = i.customId.split(':');
   if (extra) fail('Invalid ticket control.');
   if (action === 'open') {
-    if (!types[value] || i.channelId !== c.config.channel?.tickets || i.message?.author?.id !== c.client.user.id) fail('Use the ticket panel in the configured tickets channel.');
+    if (!Object.hasOwn(types, value) || i.channelId !== c.config.channel?.tickets || i.message?.author?.id !== c.client.user.id) fail('Use the ticket panel in the configured tickets channel.');
     await i.deferReply({ flags: MessageFlags.Ephemeral });
     await reply(i, await createTicket(guild, i.user, c, value));
   } else if (action === 'close' || action === 'close-submit') {
@@ -261,6 +333,7 @@ async function reaction(reaction, user, c) {
   const message = reaction.message;
   if (!message.guild || (c.config.server?.id && message.guild.id !== c.config.server.id) ||
       message.channel.id !== c.config.channel?.tickets || message.author?.id !== c.client.user.id) return false;
+  if (typeof reaction.emoji?.name !== 'string') return false;
   const kind = Object.keys(types).find(value => types[value].emoji.replace(/\ufe0f/g, '') === reaction.emoji.name.replace(/\ufe0f/g, ''));
   if (!kind) return false;
   await reaction.users.remove(user.id);

@@ -99,3 +99,71 @@ test('the guild message action defers privately and rerolls the selected giveawa
   assert.deepEqual(replies[0].allowedMentions.parse, []);
   assert.equal(edits.length, 1);
 });
+
+test('a stalled shutdown reaches its deadline without starting a second shutdown', async t => {
+  const { EventEmitter } = require('node:events');
+  const { shutdownOnSignal } = require('../index');
+  const host = new EventEmitter();
+  const errors = t.mock.method(console, 'error', () => {});
+  let release, calls = 0;
+  let exitCode;
+  host.exit = code => { exitCode = code; };
+  const pending = new Promise(resolve => { release = resolve; });
+  shutdownOnSignal({ destroy: () => { calls++; return pending; } }, host, 10);
+  host.emit('SIGTERM');
+  host.emit('SIGINT');
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(exitCode, 1);
+  assert.equal(calls, 1);
+  assert.equal(errors.mock.callCount(), 1);
+  release();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(host.listenerCount('SIGTERM'), 0);
+});
+
+test('an error after a public defer finishes the placeholder before replying privately', async () => {
+  const { replyPrivately } = require('../src/interaction-error');
+  const replies = [];
+  await replyPrivately({ deferred: true, replied: false, ephemeral: false,
+    editReply: async p => replies.push(p), followUp: async p => replies.push(p) }, 'Restricted detail');
+  assert.equal(replies.length, 2);
+  assert.ok(!replies[0].content.includes('Restricted detail'));
+  assert.equal(replies[1].content, 'Restricted detail');
+  assert.equal(replies[1].flags, MessageFlags.Ephemeral);
+  assert.deepEqual(replies[1].allowedMentions, { parse: [] });
+});
+
+test('an unusual command rejection receives a private error without raw server details', async t => {
+  const errors = t.mock.method(console, 'error', () => {});
+  let response;
+  const interaction = { guildId, inCachedGuild: () => true, isChatInputCommand: () => true,
+    commandName: 'test', reply: async p => { response = p; } };
+  for (const rejection of [undefined, null]) {
+    await handleInteraction(interaction, { features: [], config: {server: {id: guildId}},
+      commands: new Map([['test', {execute: () => Promise.reject(rejection)}]]) });
+    assert.equal(response.flags, MessageFlags.Ephemeral);
+    assert.match(response.content, /could not finish/);
+  }
+  assert.equal(errors.mock.callCount(), 2);
+});
+
+test('bulk message deletion logs only a count and skips restricted sources', async () => {
+  const { EventEmitter } = require('node:events');
+  const { Events, PermissionFlagsBits: P, PermissionsBitField, ChannelType } = require('discord.js');
+  const { attach } = require('../src/events');
+  const client = new EventEmitter(), posts = [];
+  const everyone = { id: guildId, permissions: new PermissionsBitField() };
+  const guild = { id: guildId, roles: { everyone, fetch: async () => new Map([[guildId,everyone]]) }, members: { me: {id:'bot'} } };
+  const source = { id: 'source', guildId, guild, type: ChannelType.GuildText, permissionsFor: () => new PermissionsBitField([P.ViewChannel,P.ReadMessageHistory]) };
+  const log = { id: 'log', guildId, isSendable: () => true, permissionsFor: () => new PermissionsBitField(),
+    permissionOverwrites: { cache: new Map() }, send: async payload => posts.push(payload) };
+  guild.channels = { fetch: async id => id === 'source' ? source : log };
+  const stop = attach(client, { features: [], config: { server:{id:guildId}, channel:{logs:'log'} } });
+  const deleted = new Map([['a', { content:'discarded text' }], ['b', { content:'discarded text' }]]);
+  client.emit(Events.MessageBulkDelete, deleted, source);
+  await new Promise(resolve => setImmediate(resolve));
+  source.permissionsFor = () => new PermissionsBitField();
+  client.emit(Events.MessageBulkDelete, deleted, source);
+  await stop();
+  assert.deepEqual(posts, [{content:'2 messages deleted in <#source>.', allowedMentions:{parse:[]}}]);
+});

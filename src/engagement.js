@@ -1,3 +1,4 @@
+const { replyPrivately } = require('./interaction-error');
 const { SlashCommandBuilder, MessageFlags, PermissionFlagsBits: P, ActionRowBuilder, ButtonBuilder, ButtonStyle,
   ModalBuilder, TextInputBuilder, TextInputStyle, escapeMarkdown } = require('discord.js');
 const store = require('./engagement/store');
@@ -356,8 +357,7 @@ async function submitGiveawayForm(i, context) {
     if (content !== null) await i.editReply(text(content));
   } catch (error) {
     if (!(error instanceof store.InputError)) throw error;
-    if (i.deferred || i.replied) await i.editReply(text(error.message));
-    else await i.reply(privateReply(error.message));
+    await replyPrivately(i, error.message);
   }
   return true;
 }
@@ -453,19 +453,20 @@ async function giveawayEntryRoles(i, context, id) {
 
 function command(data, execute) {
   return { data, async execute(i, context) {
+    let publicReply = false;
     try {
       input(guildAllowed(i.guild, context), 'Use this command in the configured server.');
       input(!i.user.bot, 'Bots cannot use engagement commands.');
       if (data.name === 'giveaway' && i.options.getSubcommand() === 'wizard') return await openGiveawayForm(i, context);
-      const publicReply = data.name === 'giveaway' && i.options.getSubcommand() === 'start';
+      publicReply = data.name === 'giveaway' && i.options.getSubcommand() === 'start';
       if (publicReply) { staff(i); canPost(i, context); }
       await i.deferReply(publicReply ? { allowedMentions: { parse: [] } } : { flags: MessageFlags.Ephemeral });
       const content = await execute(i, context);
       if (content !== null) await i.editReply(text(content));
     } catch (error) {
-      if (!(error instanceof store.InputError) && error.code !== 'USER_INPUT') throw error;
-      if (i.deferred || i.replied) await i.editReply(text(error.message));
-      else await i.reply(privateReply(error.message));
+      if (!(error instanceof store.InputError) && error?.code !== 'USER_INPUT') throw error;
+      if (!publicReply && (i.deferred || i.replied)) await i.editReply(text(error.message));
+      else await replyPrivately(i, error.message);
     }
   } };
 }
