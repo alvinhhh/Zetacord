@@ -18,6 +18,9 @@ function init(db) {
     CREATE TABLE IF NOT EXISTS arena_rankings (
     guild TEXT NOT NULL,user TEXT NOT NULL,wins INTEGER NOT NULL DEFAULT 0,losses INTEGER NOT NULL DEFAULT 0,
     draws INTEGER NOT NULL DEFAULT 0,points INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(guild,user));
+    CREATE TABLE IF NOT EXISTS arena_command_receipts (
+    guild TEXT NOT NULL,interaction TEXT NOT NULL,user TEXT NOT NULL,channel TEXT NOT NULL,
+    action TEXT NOT NULL,request TEXT NOT NULL,result TEXT NOT NULL,created INTEGER NOT NULL,PRIMARY KEY(guild,interaction));
     CREATE TABLE IF NOT EXISTS arena_pair_limits (
     guild TEXT NOT NULL,pair TEXT NOT NULL,next_ms INTEGER NOT NULL,PRIMARY KEY(guild,pair));`);
   initialized.add(db);

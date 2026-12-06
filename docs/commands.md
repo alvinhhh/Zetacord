@@ -1,6 +1,6 @@
 # Slash commands
 
-88 top-level commands with 304 callable command paths. Angle brackets indicate required arguments. Square brackets indicate optional arguments. The Discord command picker shows available values.
+90 top-level commands with 306 callable command paths. Angle brackets indicate required arguments. Square brackets indicate optional arguments. The Discord command picker shows available values.
 
 ## General
 
@@ -135,7 +135,8 @@
 
 | Command | Action |
 | --- | --- |
-| `/ban <user> <reason>` | Ban a member |
+| `/ban <user> <reason> [preview]` | Ban a member |
+| `/baninfo <user-id>` | Look up a current Discord ban by user ID |
 | `/clearhistory <user> <reason> <confirm>` | Delete moderation history for a user |
 | `/escalation adjudications [page]` | List local escalation decisions |
 | `/escalation disable` | Stop automatic escalation |
@@ -145,11 +146,11 @@
 | `/escalation rule <native-rule> <threshold> <action> <window> [duration]` | Save a threshold for a selected native AutoMod rule |
 | `/escalation rules` | List active escalation thresholds |
 | `/history <user> [page]` | View moderation history for a user |
-| `/kick <user> <reason>` | Kick a member |
+| `/kick <user> <reason> [preview]` | Kick a member |
 | `/lock <reason> [channel]` | Prevent members from sending messages in a channel |
 | `/mute <user> <duration> <reason>` | Mute a member for a specified duration |
 | `/purge <amount> <reason> [channel]` | Delete up to 100 recent messages |
-| `/softban <user> <reason>` | Remove a member and delete recent messages |
+| `/softban <user> <reason> [preview]` | Remove a member and delete recent messages |
 | `/unban <user-id> <reason>` | Unban a user by ID |
 | `/unlock <reason> [channel]` | Restore sending permissions in a channel |
 | `/unmute <user> <reason>` | Remove a mute or timeout from a member |
@@ -255,6 +256,7 @@
 | `/creature guide` | Read capsule odds and evolution recipes |
 | `/creature release <species> [count]` | Release duplicates for essence; retain your last copy |
 | `/daily [guess]` | Solve today’s word scramble |
+| `/game start <game> [opponent]` | Choose a game to start |
 | `/market bid <listing> <amount>` | Bid server coins on an auction |
 | `/market buy <listing>` | Purchase a fixed-price listing |
 | `/market cancel <listing>` | Cancel your listing before its first bid |

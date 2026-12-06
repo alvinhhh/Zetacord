@@ -23,7 +23,7 @@ npm run register
 npm start
 ```
 
-Open `/help` in the server. For a local check without Discord credentials, run `npm test` and `npm run register -- --dry-run`.
+Open `/help` in the server. For a local check without Discord credentials, run `npm test` and `npm run register -- --dry-run`. To include MongoDB recovery tests, set `MODERATION_TEST_MONGO_URI` to a disposable MongoDB instance. The suite creates and removes its own test database.
 
 ## Commands and configuration
 
@@ -32,7 +32,7 @@ Open `/help` in the server. For a local check without Discord credentials, run `
 | Server information | `/help`, `/avatar`, `/userinfo`, `/serverinfo`, `/membercount`, `/botinfo`, `/ip`, `/store` and `/rules` reply privately. Set the address and links under `server`. The original prefix forms and lookup aliases still post to the channel. |
 | Suggestions and bugs | `/suggest` and `/bug` send the report to its configured review channel and acknowledge it privately. Members can vote on suggestions. Administrators can accept or deny a suggestion or mark a bug reviewed. Set `bugs`, `pending_suggestions`, `accepted_suggestions` and `denied_suggestions` under `channel`. |
 | Support tickets | `/ticket open` or a `/ticketembed` panel opens a private channel for general support, purchase support, ban appeals or player reports. Ticket actions include add, remove, rename, stafflock and close. Set `category.tickets`, `role.support`, `channel.tickets` and a staff-only `channel.ticketlogs`. Give the bot Manage Channels, Manage Roles, Read Message History and Attach Files where needed. |
-| Moderation | Warn, kick, ban, softban, unban, mute, unmute, purge, lock, unlock, history and clearhistory are slash commands. Configure MongoDB for moderation and `channel.logs` for the staff audit feed. Grant the Discord permissions for the actions you enable. Move the bot role above its moderation targets and any roles it manages. |
+| Moderation | Use `/baninfo user-id` to check a current ban privately. `/ban`, `/softban` and `/kick` accept `preview:True` to show the target, reason and effect. Other staff commands include `/warn`, `/unban`, `/mute`, `/unmute`, `/purge`, `/lock`, `/unlock`, `/history` and `/clearhistory`. Configure MongoDB for moderation and `channel.logs` for the staff audit feed. Grant the Discord permissions for the actions you enable. Move the bot role above its moderation targets and any roles it manages. |
 | Staff publishing | Use `/message`, `/description`, `/embed`, `/image`, `/reaction` and `/polls` for channel posts. `/changelog` uses `channel.changelog`. `/directmessage` contacts a member. Set `client.owner` for the owner-only `/admin` and `/update` commands. |
 | Staff roles | `/grant` and `/revoke` change roles and log the action. `/movement` records promotions and demotions in `channel.movement`. |
 | Welcome and verification | Set `channel.welcome` for greetings. With `role.member` set, joining grants that role. Configure `channel.verification` to require a click on the `/verificationembed` panel instead. |
@@ -47,6 +47,8 @@ Open `/help` in the server. For a local check without Discord credentials, run `
 | `/trivia` | Answer three multiple-choice questions privately and see your score. A round stays open for ten minutes. |
 | `/daily` | Unscramble the word from its letters and clue. Submit privately with `/daily guess`. Everyone gets the same puzzle until midnight UTC. |
 | `/roll`, `/coinflip`, `/choose` | Roll up to 20 dice, flip a coin, or pick from a list. Set `share` to post the result to the channel. |
+
+Use `/game start` to launch trivia, invite a tic-tac-toe opponent, solve the daily word scramble, collect arcade supplies or open a creature capsule. Solo starts reply privately. Tic-tac-toe posts an invitation in the current channel.
 
 Tic-tac-toe and trivia keep the current turn in the Discord message, so restarting Zetacord preserves a game until its deadline.
 
@@ -73,8 +75,10 @@ Copy your existing configuration into `storage/config.json`. Environment variabl
 
 Use the original MongoDB database to retain case histories. Zetacord reads the existing `logs` collection. New timed mutes record their deadlines. Multicord kept pending timers in memory, so review any existing muted roles during the cutover. Leave `role.muted` empty for Discord timeouts or configure a muted role with appropriate channel overwrites.
 
-Existing tickets use the member ID in the channel topic under the tickets category. Keep the category and topics when migrating open tickets. Publish fresh panels when switching to a different Discord bot account. When reusing the same bot account, stop the old process before starting Zetacord.
+Existing tickets use the member ID in the channel topic under the tickets category. Keep the category, owner topics and private owner access overwrites when migrating open tickets. On closure Zetacord checks the transcript destination and retains the ticket if the conversation changes during export. Transcripts store message text and attachment links. Discord controls the lifetime of those links. Publish fresh panels when switching to a different Discord bot account. When reusing the same bot account, stop the old process before starting Zetacord.
 
 ## License
 
 GPL-3.0. See [LICENSE](LICENSE).
+
+Discord can accept an action before its reply reaches the bot. Moderation requests use the interaction ID to prevent duplicate changes on redelivery. If a result is uncertain, check the member, channel or case history before issuing a new command.

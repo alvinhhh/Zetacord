@@ -25,7 +25,7 @@ function shuffle(values, key) {
   const copy = [...values];
   const bytes = createHash('sha256').update(key).digest();
   for (let i = copy.length - 1; i > 0; i--) {
-    const j = bytes[i] % (i + 1);
+    const j = bytes[i % bytes.length] % (i + 1);
     [copy[i], copy[j]] = [copy[j], copy[i]];
   }
   return copy;
@@ -38,7 +38,7 @@ function question(seed, round) {
 
 function display(owner, seed, end, round, score, feedback) {
   const { text, choices } = question(seed, round);
-  const parts = [feedback, `**Trivia · ${round + 1}/${rounds}**`, text].filter(Boolean);
+  const parts = [feedback, `**Trivia · ${round + 1}/${rounds}** · Ends <t:${end}:R>`, text].filter(Boolean);
   return { content: parts.join('\n'), components: [new ActionRowBuilder().addComponents(choices.map((choice, n) =>
     new ButtonBuilder().setCustomId(`quiz:${owner}:${seed}:${end}:${round}:${score}:${n}`)
       .setLabel(choice).setStyle(ButtonStyle.Secondary))) ] };
@@ -47,6 +47,12 @@ function display(owner, seed, end, round, score, feedback) {
 function move(i, fields, now) {
   const [owner, seed, endText, roundText, scoreText, indexText] = fields;
   if (i.user.id !== owner) return { error: 'Start your own round with /trivia.' };
+  if (fields.length !== 6 || !/^\d{17,20}$/.test(owner) || !/^[a-f0-9]{12}$/.test(seed) ||
+      !/^\d{1,12}$/.test(endText) || !/^[0-2]$/.test(roundText) || !/^[0-2]$/.test(scoreText) ||
+      !Number.isSafeInteger(now) || now < 0 || Number(endText) <= 0 ||
+      Number(scoreText) > Number(roundText) || !/^[0-3]$/.test(indexText)) {
+    return { error: 'This quiz control is out of date. Start another with /trivia.' };
+  }
   if (now >= Number(endText)) return { content: 'This quiz expired. Start another with /trivia.', components: [] };
   const round = Number(roundText);
   const { correct, choices } = question(seed, round);
@@ -56,4 +62,4 @@ function move(i, fields, now) {
   if (round + 1 === rounds) return { content: `${feedback}\n**Final score: ${score}/${rounds}**`, components: [] };
   return display(owner, seed, Number(endText), round + 1, score, feedback);
 }
-module.exports = { display, move };
+module.exports = { display, move, shuffle };

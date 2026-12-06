@@ -41,7 +41,7 @@ function display(x, o, end, board) {
     }
     rows.push(row);
   }
-  return { content: `**Tic-tac-toe**\nX · <@${x}>    O · <@${o}>\n${status}`,
+  return { content: `**Tic-tac-toe** · Ends <t:${end}:R>\nX · <@${x}>    O · <@${o}>\n${status}`,
     components: rows, allowedMentions: { parse: [] } };
 }
 
@@ -49,22 +49,29 @@ function move(i, fields, now) {
   const [x, o, endText, board, action] = fields;
   const end = Number(endText);
   if (i.user.id !== x && i.user.id !== o) return { error: 'This game is for the two invited players.' };
-  if (now >= end) return { content: 'This game expired. Start another with /tictactoe.', components: [] };
+  if (fields.length !== 5 || !/^\d{17,20}$/.test(x) || !/^\d{17,20}$/.test(o) || x === o ||
+      !/^\d{1,12}$/.test(endText)) return { error: 'This board is out of date. Start another with /tictactoe.' };
+  if (!Number.isSafeInteger(now) || now < 0 || end <= 0) return { error: 'This board is out of date. Start another with /tictactoe.' };
   if (board === 'invite') {
-    if (action === 'cancel' && i.user.id === x) return { content: 'Invitation canceled.', components: [] };
-    if (i.user.id !== o) return { error: 'Only the invited player can answer.' };
+    if (!['accept', 'decline', 'cancel'].includes(action)) return { error: 'This invitation control is out of date. Start another with /tictactoe.' };
+    if ((action === 'cancel' && i.user.id !== x) || (action !== 'cancel' && i.user.id !== o))
+      return { error: action === 'cancel' ? 'Only the challenger can cancel the invitation.' : 'Only the invited player can answer.' };
+    if (now >= end) return { content: 'This game expired. Start another with /tictactoe.', components: [] };
+    if (action === 'cancel') return { content: 'Invitation canceled.', components: [] };
     if (action === 'accept') return display(x, o, now + 900, '---------');
-    if (action === 'decline') return { content: 'Invitation declined.', components: [] };
-    return { error: 'Only the challenger can cancel the invitation.' };
+    return { content: 'Invitation declined.', components: [] };
   }
   if (!/^[xo-]{9}$/.test(board) || outcome(board)) return { error: 'This game has ended.' };
+  const difference = [...board].reduce((count, cell) => count + (cell === 'x' ? 1 : cell === 'o' ? -1 : 0), 0);
+  if (difference !== 0 && difference !== 1) return { error: 'This board is out of date. Start another with /tictactoe.' };
   if (i.user.id !== (player(board) === 'x' ? x : o)) return { error: 'It is the other player’s turn.' };
   if (!/^[0-8]$/.test(action) || board[Number(action)] !== '-') return { error: 'Choose an empty square.' };
+  if (now >= end) return { content: 'This game expired. Start another with /tictactoe.', components: [] };
   const cell = Number(action);
   return display(x, o, end, board.slice(0, cell) + player(board) + board.slice(cell + 1));
 }
 
-const data = new SlashCommandBuilder().setName('tictactoe').setDescription('Invite a member to play tic-tac-toe')
+const data = new SlashCommandBuilder().setName('tictactoe').setDescription('Invite a member to play tic-tac-toe').setDMPermission(false)
   .addUserOption(o => o.setName('opponent').setDescription('Player to invite').setRequired(true));
 
 module.exports = { data, invite, move, outcome };

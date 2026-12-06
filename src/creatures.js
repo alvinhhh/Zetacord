@@ -143,10 +143,10 @@ const data = new SlashCommandBuilder().setName('creature').setDescription('Colle
   .addSubcommand(sub => sub.setName('evolve').setDescription('Use two duplicate copies and two essence to evolve')
     .addStringOption(option => option.setName('species').setDescription('Creature to evolve').setRequired(true).addChoices(...Object.keys(evolution).map(id => ({ name: byId.get(id).name, value: id })))))
   .addSubcommand(sub => sub.setName('guide').setDescription('Read capsule odds and evolution recipes'));
-async function execute(i, c) {
+async function execute(i, c, action) {
   const send = content => i.reply({ content, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
   if (!i.guildId || i.guildId !== c.config.server?.id || i.user.bot) return send('Use this command as a member of the configured server.');
-  const action = i.options.getSubcommand();
+  action ??= i.options.getSubcommand();
   if (action === 'guide') return send(guide);
   if (action === 'collection') {
     const current = collect(c.db, i.guildId, i.user.id);
@@ -162,4 +162,4 @@ async function execute(i, c) {
     return send(resultText(result));
   } catch (error) { if (error instanceof InputError) return send(error.message); throw error; }
 }
-module.exports = { init, commands: [{ data, execute }], species, evolution, COOLDOWN, perform, collect, InputError };
+module.exports = { startGame: (i, context) => execute(i, context, 'draw'), init, commands: [{ data, execute }], species, evolution, COOLDOWN, perform, collect, InputError };

@@ -37,6 +37,7 @@ const words = [
 ];
 
 function puzzleFor(date) {
+  if (!(date instanceof Date) || !Number.isFinite(date.getTime())) throw new RangeError('Provide a valid puzzle date.');
   const day = Math.floor(date.getTime() / 86_400_000);
   const [answer, clue] = words[((day % words.length) + words.length) % words.length];
   const seed = createHash('sha256').update(String(day)).digest();
@@ -50,12 +51,14 @@ function puzzleFor(date) {
   return { answer, clue, scramble, next: (day + 1) * 86_400 };
 }
 
-const data = new SlashCommandBuilder().setName('daily').setDescription('Solve today’s word scramble')
+const data = new SlashCommandBuilder().setName('daily').setDescription('Solve today’s word scramble').setDMPermission(false)
   .addStringOption(option => option.setName('guess').setDescription('Your answer').setMaxLength(32));
 
 async function execute(i) {
+  if (!(i.createdAt instanceof Date) || !Number.isFinite(i.createdAt.getTime()))
+    return i.reply({ content: 'This puzzle request is out of date. Start another with /daily.', flags: MessageFlags.Ephemeral });
   const puzzle = puzzleFor(i.createdAt);
-  const guess = i.options.getString('guess');
+  const guess = i.options.getString('guess')?.trim();
   const solved = guess?.trim().toLowerCase() === puzzle.answer;
   const content = solved
     ? `Solved: **${puzzle.answer.toUpperCase()}**. Next puzzle <t:${puzzle.next}:R>.`

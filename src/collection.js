@@ -145,7 +145,7 @@ function offer(db, i, type, candidate, wanted, recipient, expiry) {
   );
 }
 function checkPost(i) {
-  if (!i.memberPermissions.has(i.channel?.isThread() ? P.SendMessagesInThreads : P.SendMessages))
+  if (!i.memberPermissions?.has(i.channel?.isThread?.() ? P.SendMessagesInThreads : P.SendMessages))
     fail('You need permission to post here.');
 }
 function roll(i, c, now) {
@@ -314,7 +314,20 @@ function apply(db, g, channel, u, id, action, now) {
 async function component(i, c) {
   if (!i.customId.startsWith('collect:')) return false;
   const [, action, id] = i.customId.split(':');
-  const content = atomic(c.db, () => apply(c.db, i.guildId, i.channelId, i.user.id, id, action, Date.now()));
+  checkPost(i);
+  const content = atomic(c.db, () => {
+    const receiptAction = `component:${action}:${id}`;
+    const stored = i.id && c.db.prepare('SELECT * FROM card_command_receipts WHERE guild=? AND interaction=?').get(i.guildId, i.id);
+    if (stored) {
+      if (stored.user !== i.user.id || stored.channel !== i.channelId || stored.action !== receiptAction)
+        fail('This command ID has already been used.');
+      return JSON.parse(stored.reply);
+    }
+    const reply = apply(c.db, i.guildId, i.channelId, i.user.id, id, action, Date.now());
+    if (i.id) c.db.prepare('INSERT INTO card_command_receipts VALUES(?,?,?,?,?,?,?)')
+      .run(i.guildId, i.id, i.user.id, i.channelId, receiptAction, JSON.stringify(reply), Date.now());
+    return reply;
+  });
   await i.update({ content, components: [], allowedMentions: { parse: [] } });
   return true;
 }
@@ -329,6 +342,9 @@ const mutations = new Set(['roll', 'trade', 'add', 'release', 'wish', 'note', 'f
 function commandReply(i, c) {
   const { db } = c;
   const action = i.options.getSubcommand();
+  // Replayed public replies still require current channel access.
+  if (action === 'roll' || action === 'trade') checkPost(i);
+  if (action === 'add' && !i.memberPermissions?.has(P.ManageGuild)) fail('Manage Server is required.');
   const result = atomic(db, () => {
     if (!mutations.has(action) || (action === 'series' && !i.options.getString('name'))) return respond(i, c);
     const stored = db.prepare('SELECT * FROM card_command_receipts WHERE guild=? AND interaction=?').get(i.guildId, i.id);

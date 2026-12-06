@@ -30,3 +30,15 @@ test('guesses are private and accept the answer regardless of case', async () =>
   assert.match(replies[1].content, /Try another word/);
   assert.match(replies[2].content, /Solved/);
 });
+
+test('whitespace-only guesses show the puzzle without an incorrect-answer message', async () => {
+  let reply;
+  await commands[0].execute({ createdAt: new Date('2026-12-06T19:00:00Z'), options: { getString: () => ' \n\t ' }, reply: p => { reply = p; } });
+  assert.ok(!reply.content.includes('Try another word')); assert.match(reply.content, /Submit your answer/); assert.equal(reply.flags, MessageFlags.Ephemeral);
+});
+test('invalid puzzle dates fail explicitly and slash requests recover privately', async () => {
+  for (const date of [new Date(NaN), null, undefined, '2026-12-06']) assert.throws(() => puzzleFor(date), /valid puzzle date/);
+  let reply; await commands[0].execute({ createdAt: new Date(NaN), reply: p => { reply = p; } });
+  assert.match(reply.content, /out of date/); assert.equal(reply.flags, MessageFlags.Ephemeral);
+  assert.equal(commands[0].data.toJSON().dm_permission, false);
+});

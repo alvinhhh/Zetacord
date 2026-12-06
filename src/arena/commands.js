@@ -30,11 +30,39 @@ function selected(db, guild, user) {
   return { card, fighter: fighter(card, drills(db, guild, user, card.id).drills) };
 }
 function brief(i, content) { return i.editReply({ content: content.slice(0, 2000), allowedMentions: noMentions }); }
+function mutation(i, db, action, fn) {
+  // Legacy callers without Discord interaction IDs keep their existing behavior.
+  if (typeof i.id !== 'string' || !i.id) return atomic(db, fn);
+  const request = JSON.stringify(action === 'select' ? i.options.getString('id').toLowerCase() : action === 'challenge' ? i.options.getUser('member', true).id : null);
+  return atomic(db, () => {
+    const stored = db.prepare('SELECT * FROM arena_command_receipts WHERE guild=? AND interaction=?').get(i.guildId, i.id);
+    if (stored) {
+      if (stored.user !== i.user.id || stored.channel !== i.channelId || stored.action !== action || stored.request !== request) fail('This command ID has already been used.');
+      return JSON.parse(stored.result);
+    }
+    const result = fn();
+    db.prepare('INSERT INTO arena_command_receipts VALUES(?,?,?,?,?,?,?,?)').run(i.guildId, i.id, i.user.id, i.channelId, action, request, JSON.stringify(result), Date.now());
+    return result;
+  });
+}
 async function post(i, context, row) {
+  // A retry may arrive after the match advanced or its board was already delivered.
+  expire(context.db, row.guild, Date.now());
+  row = match(context.db, row.id);
+  if (!['pending', 'active'].includes(row.state)) return i.editReply({ ...board(row), components: [] });
+  if (row.message) return brief(i, `Arena board: https://discord.com/channels/${row.guild}/${row.channel}/${row.message}`);
   // Persist before delivery; resume can safely bind a new board after an uncertain send.
   const c = await channel(i.guild, row.channel);
   const sent = await c.send(board(row));
-  context.db.prepare('UPDATE arena_matches SET message=? WHERE id=? AND version=?').run(sent.id, row.id, row.version);
+  expire(context.db, row.guild, Date.now());
+  const changed = context.db.prepare('UPDATE arena_matches SET message=? WHERE id=? AND version=? AND message IS NULL').run(sent.id, row.id, row.version);
+  if (!changed.changes) {
+    // The new message has no authority over this match. Disable its visible controls when possible.
+    await sent.edit?.({ components: [] }).catch(() => {});
+    const current = match(context.db, row.id);
+    if (current.message && ['pending', 'active'].includes(current.state)) return brief(i, `Arena board: https://discord.com/channels/${current.guild}/${current.channel}/${current.message}`);
+    return i.editReply({ ...board(current), components: [] });
+  }
   await brief(i, `Arena board: https://discord.com/channels/${row.guild}/${row.channel}/${sent.id}`);
 }
 function recent(db, guild, user, now) {
@@ -60,15 +88,16 @@ async function execute(i, context) {
     }
     if (action === 'select') {
       const id = i.options.getString('id').toLowerCase();
-      atomic(db, () => {
+      const reply = mutation(i, db, action, () => {
         if (live(db, i.guildId, i.user.id, now)) fail('Finish or decline your current match before changing selection.');
         if (!owned(db, i.guildId, i.user.id, id)) fail('Select a character you currently own in this server.');
         db.prepare('INSERT INTO arena_profiles(guild,user,card) VALUES(?,?,?) ON CONFLICT(guild,user) DO UPDATE SET card=excluded.card').run(i.guildId, i.user.id, id);
+        return `Selected ${id}.`;
       });
-      return brief(i, `Selected ${id}.`);
+      return brief(i, reply);
     }
     if (action === 'train') {
-      const result = atomic(db, () => {
+      const result = mutation(i, db, action, () => {
         if (live(db, i.guildId, i.user.id, now)) fail('Training is unavailable during a pending or active match.');
         const { card } = selected(db, i.guildId, i.user.id), training = drills(db, i.guildId, i.user.id, card.id);
         if (training.drills >= 20) fail('This character has completed all 20 drills.');
@@ -82,7 +111,7 @@ async function execute(i, context) {
       const target = i.options.getUser('member', true);
       if (target.id === i.user.id || target.bot) fail('Choose another human server member.');
       await member(i.guild, target.id, c);
-      const row = atomic(db, () => {
+      const row = mutation(i, db, action, () => {
         if (live(db, i.guildId, i.user.id, now) || live(db, i.guildId, target.id, now)) fail('One of these members already has a pending or active match.');
         if ((profile(db, i.guildId, i.user.id)?.challenge_at ?? 0) > now) fail('Wait one minute between challenges.');
         if (db.prepare("SELECT count(*) AS n FROM arena_matches WHERE guild=? AND state IN ('pending','active')").get(i.guildId).n >= 100) fail('The arena has 100 live matches. Wait for a match to finish.');
@@ -95,20 +124,21 @@ async function execute(i, context) {
       });
       return post(i, context, row);
     }
-    const row = atomic(db, () => recent(db, i.guildId, i.user.id, now));
-    if (!row) return brief(i, 'No arena match. Select a character and use /arena challenge.');
-    if (action === 'status') return i.editReply({ ...board(row), components: [] });
     if (action === 'resume') {
-      if (!['pending', 'active'].includes(row.state)) fail('This match has ended. Use /arena status.');
-      if (row.channel !== i.channelId) fail(`Resume this match in <#${row.channel}>.`);
-      if (row.resume_at + 30000 > now) fail('Wait 30 seconds before publishing another arena board.');
-      const refreshed = atomic(db, () => {
+      const refreshed = mutation(i, db, action, () => {
+        const row = recent(db, i.guildId, i.user.id, now);
+        if (!row || !['pending', 'active'].includes(row.state)) fail('This match has ended. Use /arena status.');
+        if (row.channel !== i.channelId) fail(`Resume this match in <#${row.channel}>.`);
+        if (row.resume_at + 30000 > now) fail('Wait 30 seconds before publishing another arena board.');
         if (!intact(db, row)) return finish(db, row, null, 'Character ownership changed. Match closed without ranking changes.', now, false);
         db.prepare('UPDATE arena_matches SET version=version+1,message=NULL,resume_at=? WHERE id=? AND version=?').run(now, row.id, row.version);
         return match(db, row.id);
       });
       return post(i, context, refreshed);
     }
+    const row = atomic(db, () => recent(db, i.guildId, i.user.id, now));
+    if (!row) return brief(i, 'No arena match. Select a character and use /arena challenge.');
+    if (action === 'status') return i.editReply({ ...board(row), components: [] });
     fail('Unknown arena action.');
   });
 }

@@ -83,11 +83,11 @@ const data = new SlashCommandBuilder().setName('arcade').setDescription('Fishing
   .addSubcommand(s => s.setName('prestige').setDescription('Review optional career prestige, then explicitly confirm')
     .addStringOption(o => o.setName('confirm').setDescription('Confirmation token from the prestige preview').setMinLength(24).setMaxLength(24)));
 
-async function execute(i, context) {
+async function execute(i, context, action) {
   const reply = content => i.reply({ content, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
   if (!i.guildId) return reply('Arcade games are available in servers.');
+  action ??= i.options.getSubcommand();
   const db = context.db, guild = i.guildId, user = i.user.id, now = Date.now();
-  const action = i.options.getSubcommand();
   try {
     if (action === 'guide') return reply(GUIDE);
     if (action === 'jobs') return reply(careers.describe(db, guild, user));
@@ -135,4 +135,4 @@ async function execute(i, context) {
   }
 }
 
-module.exports = { init: careers.init, commands: [{ data, execute }] };
+module.exports = { startGame: (i, context) => execute(i, context, 'start'), init: careers.init, commands: [{ data, execute }] };
