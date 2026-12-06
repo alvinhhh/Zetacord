@@ -1,0 +1,93 @@
+'use strict';
+
+const { ModerationError } = require('./core');
+
+function schemas(mongoose) {
+  // Keep the original field names and collection so existing records remain readable.
+  const log = new mongoose.Schema({
+    serverID: String, userID: String, userName: String, mod: String,
+    type: String, reason: String, date: String, moderatorID: String,
+    createdAt: Date, channelID: String, duration: Number,
+  }, { collection: 'logs', bufferCommands: false });
+  const punishment = new mongoose.Schema({
+    _id: String, serverID: { type: String, required: true },
+    userID: { type: String, required: true }, userName: String,
+    kind: { type: String, enum: ['role', 'timeout'], required: true },
+    roleID: String, expiresAt: { type: Date, required: true },
+    state: { type: String, enum: ['pending', 'active'], required: true },
+    moderatorID: String, createdAt: Date,
+  }, { collection: 'moderation_punishments', bufferCommands: false });
+  // Expiry is processed explicitly; a TTL index would remove records before unmuting.
+  punishment.index({ serverID: 1, expiresAt: 1 });
+  const lock = new mongoose.Schema({
+    _id: String, serverID: String, channelID: String,
+    previous: { type: mongoose.Schema.Types.Mixed, required: true }, createdAt: Date,
+  }, { collection: 'moderation_locks', bufferCommands: false });
+  return { log, punishment, lock };
+}
+
+function createStore(connection, mongoose) {
+  const definitions = schemas(mongoose);
+  const Log = connection.models.ZetacordLog || connection.model('ZetacordLog', definitions.log);
+  const Punishment = connection.models.ZetacordPunishment || connection.model('ZetacordPunishment', definitions.punishment);
+  const Lock = connection.models.ZetacordLock || connection.model('ZetacordLock', definitions.lock);
+  const key = (guildID, userID) => `${guildID}:${userID}`;
+  return {
+    append: record => Log.create(record),
+    async history(serverID, userID, page, size) {
+      const filter = { serverID, userID };
+      const [records, count] = await Promise.all([
+        Log.find(filter).sort({ _id: -1 }).skip((page - 1) * size).limit(size).lean().exec(),
+        Log.countDocuments(filter).exec(),
+      ]);
+      return { records, count };
+    },
+    async clearHistory(serverID, userID) {
+      const result = await Log.deleteMany({ serverID, userID }).exec();
+      return result.deletedCount;
+    },
+    getMute: (guildID, userID) => Punishment.findOne({ _id: key(guildID, userID), serverID: guildID, userID }).lean().exec(),
+    createMute: record => Punishment.create({ ...record, _id: key(record.serverID, record.userID), state: 'pending' }),
+    activateMute: (guildID, userID) => Punishment.updateOne({ _id: key(guildID, userID), serverID: guildID }, { $set: { state: 'active' } }).exec(),
+    removeMute: (guildID, userID) => Punishment.deleteOne({ _id: key(guildID, userID), serverID: guildID }).exec(),
+    dueMutes: (guildIDs, now) => Punishment.find({ serverID: { $in: guildIDs }, expiresAt: { $lte: now } }).sort({ expiresAt: 1 }).lean().exec(),
+    getLock: (guildID, channelID) => Lock.findOne({ _id: key(guildID, channelID), serverID: guildID }).lean().exec(),
+    createLock: record => Lock.create({ ...record, _id: key(record.serverID, record.channelID) }),
+    removeLock: (guildID, channelID) => Lock.deleteOne({ _id: key(guildID, channelID), serverID: guildID }).exec(),
+    close: () => connection.close(),
+  };
+}
+
+const stores = new WeakMap();
+
+async function getStore(context) {
+  if (context.moderationStore) return context.moderationStore;
+  if (!context.config?.client?.database) {
+    throw new ModerationError('Configure client.database to store moderation history and mute deadlines.');
+  }
+  const owner = context.client || context;
+  let promise = stores.get(owner);
+  if (!promise) {
+    promise = (async () => {
+      const mongoose = require('mongoose');
+      const connection = mongoose.createConnection(context.config.client.database, {
+        serverSelectionTimeoutMS: 5000, connectTimeoutMS: 5000,
+        bufferCommands: false, autoIndex: false,
+      });
+      // Do not print driver errors: they can contain connection credentials.
+      connection.on('error', () => {});
+      try {
+        await connection.asPromise();
+        return createStore(connection, mongoose);
+      } catch {
+        await connection.close().catch(() => {});
+        throw new ModerationError('The moderation database is unavailable. Try again after the connection is restored.');
+      }
+    })();
+    stores.set(owner, promise);
+    promise.catch(() => stores.delete(owner));
+  }
+  return promise;
+}
+
+module.exports = { getStore, createStore, schemas };

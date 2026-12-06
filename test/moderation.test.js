@@ -1,0 +1,511 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { PermissionsBitField, PermissionFlagsBits: P, ChannelType, MessageFlags } = require('discord.js');
+const { commands } = require('../src/moderation');
+const { parseDuration, assertTarget, MAX_TIMEOUT } = require('../src/moderation/core');
+const { processDueMutes, exclusive, ready } = require('../src/moderation/service');
+const { schemas, createStore } = require('../src/moderation/store');
+
+const GUILD = '100000000000000001';
+const ACTOR = '100000000000000002';
+const BOT = '100000000000000003';
+const TARGET = '100000000000000004';
+const CHANNEL = '100000000000000005';
+const ROLE = '100000000000000006';
+const OTHER = '100000000000000007';
+
+function role(id, position, guild) {
+  return { id, position, guild, managed: false, comparePositionTo(other) { return position - other.position; } };
+}
+function memoryStore() {
+  const records = [], mutes = new Map(), locks = new Map();
+  return {
+    records, mutes, locks,
+    async append(record) { records.push(record); },
+    async history(serverID, userID, page, size) {
+      const matching = records.filter(record => record.serverID === serverID && record.userID === userID).reverse();
+      return { records: matching.slice((page - 1) * size, page * size), count: matching.length };
+    },
+    async clearHistory(serverID, userID) {
+      let count = 0;
+      for (let i = records.length - 1; i >= 0; i--) {
+        if (records[i].serverID === serverID && records[i].userID === userID) { records.splice(i, 1); count++; }
+      }
+      return count;
+    },
+    async getMute(guildID, userID) { return mutes.get(`${guildID}:${userID}`); },
+    async createMute(record) {
+      const key = `${record.serverID}:${record.userID}`;
+      if (mutes.has(key)) throw Object.assign(new Error(), { code: 11000 });
+      mutes.set(key, { ...record, state: 'pending' });
+    },
+    async activateMute(guildID, userID) { mutes.get(`${guildID}:${userID}`).state = 'active'; },
+    async removeMute(guildID, userID) { mutes.delete(`${guildID}:${userID}`); },
+    async dueMutes(ids, now) { return [...mutes.values()].filter(record => ids.includes(record.serverID) && record.expiresAt <= now); },
+    async getLock(guildID, channelID) { return locks.get(`${guildID}:${channelID}`); },
+    async createLock(record) { locks.set(`${record.serverID}:${record.channelID}`, record); },
+    async removeLock(guildID, channelID) { locks.delete(`${guildID}:${channelID}`); },
+  };
+}
+
+function fixture(overrides = {}) {
+  const calls = [], guild = { id: GUILD, ownerId: OTHER, available: true };
+  const perms = new PermissionsBitField(Object.values(P));
+  const makeMember = (id, position) => ({
+    id, guild, user: { id, username: `user${position}`, tag: `user${position}` },
+    permissions: new PermissionsBitField(perms.bitfield), moderatable: true,
+    roles: {
+      highest: role(`${id}0`, position, guild), cache: new Map(),
+      async add(id) { calls.push(['role-add', id]); this.cache.set(id, {}); },
+      async remove(id) { calls.push(['role-remove', id]); this.cache.delete(id); },
+    },
+    async kick(reason) { calls.push(['kick', reason]); },
+    async timeout(duration, reason) {
+      calls.push(['timeout', duration, reason]);
+      this.communicationDisabledUntilTimestamp = duration ? Date.now() + duration : null;
+    },
+    async disableCommunicationUntil(until, reason) {
+      calls.push(['timeout-until', until, reason]);
+      this.communicationDisabledUntilTimestamp = until.getTime();
+    },
+  });
+  const actor = makeMember(ACTOR, 10), bot = makeMember(BOT, 20), target = makeMember(TARGET, 1);
+  target.permissions = new PermissionsBitField();
+  const mutedRole = role(ROLE, 2, guild);
+  const members = new Map([[ACTOR, actor], [BOT, bot], [TARGET, target]]);
+  guild.members = {
+    async fetch({ user }) {
+      if (!members.has(user)) throw Object.assign(new Error(), { code: 10007 });
+      return members.get(user);
+    },
+    async fetchMe() { return bot; },
+  };
+  guild.roles = { async fetch(id) { return id === ROLE ? mutedRole : null; } };
+  guild.bans = {
+    async create(id, options) { calls.push(['ban', id, options]); },
+    async remove(id, reason) { calls.push(['unban', id, reason]); },
+    async fetch(id) { calls.push(['fetch-ban', id]); return { user: { id, username: 'banned' } }; },
+  };
+  const overwrites = new Map();
+  const channel = {
+    id: CHANNEL, guild, name: 'general', type: ChannelType.GuildText,
+    permissionsFor(member) { return member.permissions; },
+    isTextBased() { return true; },
+    async send(message) { calls.push(['log', message]); },
+    async bulkDelete(amount, filterOld) { calls.push(['purge', amount, filterOld]); return { size: amount - 1 }; },
+    permissionOverwrites: {
+      cache: overwrites,
+      async edit(id, changes, options) {
+        calls.push(['overwrite', id, changes, options]);
+        const old = overwrites.get(id) || { allow: new PermissionsBitField(), deny: new PermissionsBitField() };
+        for (const [name, value] of Object.entries(changes)) {
+          old.allow.remove(P[name]); old.deny.remove(P[name]);
+          if (value === true) old.allow.add(P[name]);
+          if (value === false) old.deny.add(P[name]);
+        }
+        overwrites.set(id, old);
+      },
+    },
+  };
+  guild.channels = { async fetch(id) { if (id !== CHANNEL) throw new Error(); return channel; } };
+  const options = { user: target.user, reason: 'Test reason', duration: '30m', amount: 5, 'user-id': TARGET, confirm: true };
+  const interaction = {
+    guild, user: actor.user, channelId: CHANNEL, deferred: false, replied: false,
+    inGuild() { return true; },
+    options: Object.fromEntries(['User', 'String', 'Integer', 'Boolean', 'Channel'].map(type => [`get${type}`, name => options[name] ?? null])),
+    async deferReply(reply) { this.deferred = true; calls.push(['defer', reply]); },
+    async editReply(reply) { this.output = reply; calls.push(['reply', reply]); },
+    async reply(reply) { this.replied = true; this.output = reply; calls.push(['reply', reply]); },
+  };
+  const store = memoryStore();
+  const client = { user: bot.user, guilds: { cache: new Map([[GUILD, guild]]) } };
+  const context = { config: { client: {}, server: {}, channel: {}, role: {}, ...overrides }, moderationStore: store, client };
+  return { calls, guild, actor, bot, target, channel, mutedRole, members, options, interaction, store, context, client,
+    run: name => commands.find(command => command.data.name === name).execute(interaction, context) };
+}
+
+test('all 12 slash definitions serialize with default moderation permissions', () => {
+  assert.equal(commands.length, 12);
+  assert.equal(new Set(commands.map(command => command.data.name)).size, 12);
+  for (const command of commands) {
+    const data = command.data.toJSON();
+    assert.ok(data.default_member_permissions);
+  }
+});
+
+test('duration parsing accepts precise units and rejects overflow, junk and timeout limits', () => {
+  assert.equal(parseDuration('30m'), 1800000);
+  assert.equal(parseDuration('1.5h'), 5400000);
+  assert.equal(parseDuration('2W'), 1209600000);
+  for (const value of ['0s', '-1m', 'NaN', '30', '1h junk', '999999999999d', '366d', '0.0001s']) {
+    assert.throws(() => parseDuration(value));
+  }
+  assert.throws(() => parseDuration('29d', MAX_TIMEOUT));
+});
+
+test('target validation rejects self, owner, bot, equal roles and foreign guild members', () => {
+  const f = fixture();
+  assertTarget(f.guild, f.actor, f.bot, f.target);
+  assert.throws(() => assertTarget(f.guild, f.actor, f.bot, f.actor), /yourself/);
+  assert.throws(() => assertTarget(f.guild, f.actor, f.bot, f.bot), /this bot/);
+  f.guild.ownerId = TARGET;
+  assert.throws(() => assertTarget(f.guild, f.actor, f.bot, f.target), /owner/);
+  f.guild.ownerId = OTHER;
+  f.target.roles.highest = role(TARGET, 10, f.guild);
+  assert.throws(() => assertTarget(f.guild, f.actor, f.bot, f.target), /Your highest role/);
+  f.guild.ownerId = ACTOR;
+  assertTarget(f.guild, f.actor, f.bot, f.target);
+  f.target.roles.highest = role(TARGET, 20, f.guild);
+  assert.throws(() => assertTarget(f.guild, f.actor, f.bot, f.target), /bot’s highest/);
+  f.target.guild = { id: OTHER };
+  assert.throws(() => assertTarget(f.guild, f.actor, f.bot, f.target), /this server/);
+});
+
+test('rejects DMs and configured foreign guilds before deferring or mutating', async () => {
+  const f = fixture({ server: { id: OTHER } });
+  await f.run('ban');
+  assert.match(f.interaction.output.content, /not enabled/);
+  assert.equal(f.calls.some(call => call[0] === 'defer'), false);
+  f.interaction.guild = null;
+  await f.run('ban');
+  assert.match(f.interaction.output.content, /in a server/);
+});
+
+test('configured bot owner does not bypass Discord permissions', async () => {
+  const f = fixture({ client: { owner: ACTOR } });
+  f.actor.permissions = new PermissionsBitField();
+  await f.run('ban');
+  assert.match(f.interaction.output.content, /do not have permission/);
+  assert.equal(f.calls.some(call => call[0] === 'ban'), false);
+  assert.deepEqual(f.calls[0], ['defer', { flags: MessageFlags.Ephemeral }]);
+});
+
+test('permission and bot hierarchy failures never perform a ban', async () => {
+  const f = fixture();
+  f.bot.permissions.remove([P.Administrator, P.BanMembers]);
+  await f.run('ban');
+  assert.equal(f.calls.some(call => call[0] === 'ban'), false);
+  assert.equal(f.store.records.length, 0);
+  f.bot.permissions.add(P.BanMembers);
+  f.target.roles.highest = role(TARGET, 30, f.guild);
+  await f.run('ban');
+  assert.equal(f.calls.some(call => call[0] === 'ban'), false);
+});
+
+test('ban awaits Discord and writes a compatible history record', async () => {
+  const f = fixture();
+  await f.run('ban');
+  assert.match(f.interaction.output.content, /^Banned/);
+  assert.equal(f.store.records[0].serverID, GUILD);
+  assert.equal(f.store.records[0].userID, TARGET);
+  assert.equal(f.store.records[0].type, 'Ban');
+  assert.match(f.store.records[0].date, /^\d{2}\/\d{2}\/\d{4}$/);
+  assert.equal(f.calls.find(call => call[0] === 'ban')[2].deleteMessageSeconds, 0);
+  assert.deepEqual(f.interaction.output.allowedMentions, { parse: [] });
+});
+
+test('failed Discord mutation does not write a successful record', async () => {
+  const f = fixture();
+  f.guild.bans.create = async () => { throw Object.assign(new Error('private API detail'), { code: 50013 }); };
+  await f.run('ban');
+  assert.match(f.interaction.output.content, /Discord denied/);
+  assert.equal(f.store.records.length, 0);
+  assert.doesNotMatch(f.interaction.output.content, /private API detail/);
+});
+
+test('softban is ordered and reports retained ban if unban fails', async () => {
+  const f = fixture();
+  await f.run('softban');
+  const effects = f.calls.filter(call => ['ban', 'unban'].includes(call[0]));
+  assert.deepEqual(effects.map(call => call[0]), ['ban', 'unban']);
+  assert.equal(effects[0][2].deleteMessageSeconds, 86400);
+  f.guild.bans.remove = async () => { throw new Error(); };
+  await f.run('softban');
+  assert.match(f.interaction.output.content, /unban failed/);
+  assert.equal(f.store.records.at(-1).type, 'Ban');
+});
+
+test('unban uses a banned user ID and logs the fetched user', async () => {
+  const f = fixture();
+  await f.run('unban');
+  assert.match(f.interaction.output.content, /^Unbanned/);
+  assert.equal(f.store.records[0].userID, TARGET);
+  f.options['user-id'] = '../../invalid';
+  await f.run('unban');
+  assert.match(f.interaction.output.content, /valid user ID/);
+});
+
+test('warn requires a successful record and optional logging failures are explicit', async () => {
+  const f = fixture({ channel: { logs: OTHER } });
+  await f.run('warn');
+  assert.equal(f.store.records[0].type, 'Warn');
+  assert.match(f.interaction.output.content, /log channel could not/);
+  f.store.append = async () => { throw new Error('mongodb://private'); };
+  await f.run('warn');
+  assert.doesNotMatch(f.interaction.output.content, /Warning recorded|mongodb/);
+});
+
+test('a missing database blocks actions before Discord mutation', async () => {
+  const f = fixture();
+  delete f.context.moderationStore;
+  await f.run('kick');
+  assert.match(f.interaction.output.content, /client.database/);
+  assert.equal(f.calls.some(call => call[0] === 'kick'), false);
+});
+
+test('mute without a configured role uses a native timeout and persists its deadline first', async () => {
+  const f = fixture();
+  f.target.disableCommunicationUntil = async until => {
+    assert.ok(await f.store.getMute(GUILD, TARGET));
+    f.calls.push(['timeout-until', until]);
+  };
+  await f.run('mute');
+  const saved = await f.store.getMute(GUILD, TARGET);
+  assert.equal(f.calls.find(call => call[0] === 'timeout-until')[1], saved.expiresAt);
+  assert.equal(saved.kind, 'timeout');
+  assert.equal(saved.state, 'active');
+  assert.ok(saved.expiresAt > Date.now());
+  assert.equal(f.store.records[0].type, 'Mute');
+});
+
+test('native mute rejects over 28 days, administrators and existing timeouts', async () => {
+  const f = fixture();
+  f.options.duration = '29d';
+  await f.run('mute');
+  assert.match(f.interaction.output.content, /28d/);
+  f.options.duration = '1h';
+  f.target.permissions.add(P.Administrator);
+  await f.run('mute');
+  assert.match(f.interaction.output.content, /Administrator/);
+  f.target.permissions.remove(P.Administrator);
+  f.target.moderatable = false;
+  await f.run('mute');
+  assert.match(f.interaction.output.content, /does not allow/);
+  f.target.moderatable = true;
+  f.target.communicationDisabledUntilTimestamp = Date.now() + 60000;
+  await f.run('mute');
+  assert.match(f.interaction.output.content, /already has an active timeout/);
+  assert.equal(f.store.mutes.size, 0);
+});
+
+test('configured muted role supports legacy role mutes beyond the timeout limit', async () => {
+  const f = fixture({ role: { muted: ROLE } });
+  f.options.duration = '60d';
+  await f.run('mute');
+  assert.equal(f.target.roles.cache.has(ROLE), true);
+  assert.equal((await f.store.getMute(GUILD, TARGET)).roleID, ROLE);
+  assert.equal(f.calls.some(call => call[0] === 'timeout-until'), false);
+  await f.run('mute');
+  assert.match(f.interaction.output.content, /already has the muted role/);
+});
+
+test('invalid, managed and higher muted roles are rejected', async () => {
+  const f = fixture({ role: { muted: OTHER } });
+  await f.run('mute');
+  assert.match(f.interaction.output.content, /Configure a muted role/);
+  f.context.config.role.muted = ROLE;
+  f.mutedRole.managed = true;
+  await f.run('mute');
+  assert.match(f.interaction.output.content, /Configure a muted role/);
+  f.mutedRole.managed = false;
+  f.actor.roles.highest = role(ACTOR, 2, f.guild);
+  await f.run('mute');
+  assert.match(f.interaction.output.content, /above the muted role/);
+  assert.equal(f.store.mutes.size, 0);
+});
+
+test('failed mute retains its pending deadline for uncertain Discord outcomes', async () => {
+  const f = fixture();
+  f.target.disableCommunicationUntil = async () => { throw new Error('network lost'); };
+  await f.run('mute');
+  assert.match(f.interaction.output.content, /deadline is saved/);
+  assert.equal((await f.store.getMute(GUILD, TARGET)).state, 'pending');
+  assert.equal(f.store.records.length, 0);
+});
+
+test('manual unmute removes legacy role mutes even without a saved deadline', async () => {
+  const f = fixture({ role: { muted: ROLE } });
+  f.target.roles.cache.set(ROLE, {});
+  await f.run('unmute');
+  assert.equal(f.target.roles.cache.has(ROLE), false);
+  assert.equal(f.store.records[0].type, 'Unmute');
+});
+
+test('manual unmute removes saved role after config changes, and cancels expiry', async () => {
+  const f = fixture({ role: { muted: ROLE } });
+  await f.run('mute');
+  f.context.config.role.muted = '';
+  await f.run('unmute');
+  assert.equal(f.target.roles.cache.has(ROLE), false);
+  assert.equal(f.store.mutes.size, 0);
+  await processDueMutes(f.client, f.context, f.store, new Date(Date.now() + 3600000));
+  assert.equal(f.store.records.filter(record => record.type === 'Unmute').length, 1);
+});
+
+test('native unmute clears Discord timeout and persistent deadline', async () => {
+  const f = fixture();
+  await f.run('mute');
+  await f.run('unmute');
+  assert.ok(f.calls.some(call => call[0] === 'timeout' && call[1] === null));
+  assert.equal(f.store.mutes.size, 0);
+});
+
+test('startup sweep restores overdue role mutes and records automatic unmute', async () => {
+  const f = fixture();
+  f.target.roles.cache.set(ROLE, {});
+  await f.store.createMute({ serverID: GUILD, userID: TARGET, userName: 'legacy', roleID: ROLE, kind: 'role', expiresAt: new Date(0) });
+  await processDueMutes(f.client, f.context, f.store);
+  assert.equal(f.target.roles.cache.has(ROLE), false);
+  assert.equal(f.store.mutes.size, 0);
+  assert.equal(f.store.records[0].type, 'Unmute');
+  assert.equal(f.store.records[0].moderatorID, BOT);
+});
+
+test('expiry never removes another guild’s role or extends into a later mute', async () => {
+  const f = fixture();
+  const future = { serverID: GUILD, userID: TARGET, kind: 'role', roleID: ROLE, expiresAt: new Date(Date.now() + 60000) };
+  await f.store.createMute(future);
+  f.store.dueMutes = async () => [future, { ...future, serverID: OTHER, expiresAt: new Date(0) }];
+  await processDueMutes(f.client, f.context, f.store);
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.store.mutes.size, 1);
+});
+
+test('expiry retries permission failures and continues other due members', async t => {
+  const f = fixture();
+  const secondID = '100000000000000009';
+  f.target.roles.cache.set(ROLE, {});
+  f.target.roles.remove = async () => { throw Object.assign(new Error(), { code: 50013 }); };
+  await f.store.createMute({ serverID: GUILD, userID: TARGET, kind: 'role', roleID: ROLE, expiresAt: new Date(0) });
+  await f.store.createMute({ serverID: GUILD, userID: secondID, kind: 'timeout', expiresAt: new Date(0) });
+  t.mock.method(console, 'error', () => {});
+  await processDueMutes(f.client, f.context, f.store);
+  assert.ok(await f.store.getMute(GUILD, TARGET));
+  assert.equal(await f.store.getMute(GUILD, secondID), undefined);
+});
+
+test('expiry does not clear a later native timeout set outside the bot', async () => {
+  const f = fixture();
+  f.target.communicationDisabledUntilTimestamp = Date.now() + 86400000;
+  await f.store.createMute({ serverID: GUILD, userID: TARGET, kind: 'timeout', expiresAt: new Date(0) });
+  await processDueMutes(f.client, f.context, f.store);
+  assert.equal(f.calls.some(call => call[0] === 'timeout'), false);
+  assert.equal(f.store.records[0].type, 'Mute expired');
+  assert.match(f.store.records[0].reason, /remains active/);
+});
+
+test('ready is idempotent and handles missing database configuration', async () => {
+  const f = fixture();
+  const handle = await ready(f.client, f.context);
+  assert.equal(await ready(f.client, f.context), handle);
+  handle.stop();
+  delete f.context.moderationStore;
+  assert.equal(await ready(f.client, f.context), undefined);
+});
+
+test('purge bounds deletion and reports actual count after filtering old messages', async () => {
+  const f = fixture();
+  await f.run('purge');
+  assert.deepEqual(f.calls.find(call => call[0] === 'purge'), ['purge', 5, true]);
+  assert.match(f.interaction.output.content, /Deleted 4 messages/);
+  f.options.amount = 101;
+  await f.run('purge');
+  assert.match(f.interaction.output.content, /1 to 100/);
+});
+
+test('channel moderation rejects foreign channels and missing channel permissions', async () => {
+  const f = fixture();
+  f.channel.guild = { id: OTHER };
+  await f.run('lock');
+  assert.match(f.interaction.output.content, /this server/);
+  f.channel.guild = f.guild;
+  f.channel.permissionsFor = () => new PermissionsBitField();
+  await f.run('purge');
+  assert.match(f.interaction.output.content, /cannot view/);
+  assert.equal(f.calls.some(call => ['purge', 'overwrite'].includes(call[0])), false);
+});
+
+test('lock preserves unrelated overwrites and unlock restores previous tri-state permissions', async () => {
+  const f = fixture();
+  f.channel.permissionOverwrites.cache.set(GUILD, {
+    allow: new PermissionsBitField([P.SendMessages, P.AttachFiles]), deny: new PermissionsBitField([P.CreatePublicThreads]),
+  });
+  await f.run('lock');
+  const locked = f.channel.permissionOverwrites.cache.get(GUILD);
+  assert.equal(locked.deny.has(P.SendMessages), true);
+  assert.equal(locked.allow.has(P.AttachFiles), true);
+  await f.run('unlock');
+  assert.equal(locked.allow.has(P.SendMessages), true);
+  assert.equal(locked.deny.has(P.CreatePublicThreads), true);
+  assert.equal(locked.allow.has(P.SendMessagesInThreads) || locked.deny.has(P.SendMessagesInThreads), false);
+  assert.equal(locked.allow.has(P.AttachFiles), true);
+  assert.equal(f.store.locks.size, 0);
+});
+
+test('unlock handles legacy locks by restoring inheritance without granting access', async () => {
+  const f = fixture();
+  await f.run('unlock');
+  const changes = f.calls.find(call => call[0] === 'overwrite')[2];
+  assert.deepEqual(changes, { SendMessages: null });
+  assert.match(f.interaction.output.content, /inherit/);
+});
+
+test('history reads legacy records, bounds embeds and paginates beyond 25 cases', async () => {
+  const f = fixture();
+  for (let i = 0; i < 31; i++) f.store.records.push({ serverID: GUILD, userID: TARGET, type: 'Warn', mod: 'old mod', date: '12/01/2020', reason: 'x'.repeat(5000) });
+  f.options.page = 6;
+  await f.run('history');
+  const embed = f.interaction.output.embeds[0].toJSON();
+  assert.equal(embed.fields.length, 5);
+  assert.match(embed.footer.text, /6 of 7/);
+  assert.ok(embed.fields.every(field => field.value.length <= 1000));
+});
+
+test('clearhistory needs confirmation, scopes to guild and retains active punishments', async () => {
+  const f = fixture();
+  await f.store.createMute({ serverID: GUILD, userID: TARGET, kind: 'timeout', expiresAt: new Date(Date.now() + 60000) });
+  f.store.records.push({ serverID: GUILD, userID: TARGET }, { serverID: OTHER, userID: TARGET });
+  f.options.confirm = false;
+  await f.run('clearhistory');
+  assert.equal(f.store.records.length, 2);
+  f.options.confirm = true;
+  await f.run('clearhistory');
+  assert.equal(f.store.records.length, 1);
+  assert.equal(f.store.records[0].serverID, OTHER);
+  assert.equal(f.store.mutes.size, 1);
+});
+
+test('database schemas reuse logs and never TTL-delete punishment deadlines', () => {
+  const mongoose = require('mongoose');
+  const definitions = schemas(mongoose);
+  assert.equal(definitions.log.options.collection, 'logs');
+  assert.equal(definitions.log.path('date').instance, 'String');
+  assert.equal(definitions.punishment.options.collection, 'moderation_punishments');
+  assert.ok(definitions.punishment.indexes().every(([, options]) => !('expireAfterSeconds' in options)));
+});
+
+test('store queries always scope history, punishment and locks by guild', async () => {
+  const calls = [];
+  const query = { sort() { return this; }, skip() { return this; }, limit() { return this; }, lean() { return this; }, async exec() { return []; } };
+  const model = Object.fromEntries(['find', 'countDocuments', 'deleteMany', 'findOne', 'updateOne', 'deleteOne'].map(method => [method, (...args) => { calls.push([method, ...args]); return query; }]));
+  const store = createStore({ models: {}, model() { return model; } }, require('mongoose'));
+  await store.history(GUILD, TARGET, 1, 5);
+  await store.clearHistory(GUILD, TARGET);
+  await store.getMute(GUILD, TARGET);
+  await store.activateMute(GUILD, TARGET);
+  await store.removeMute(GUILD, TARGET);
+  await store.getLock(GUILD, CHANNEL);
+  await store.removeLock(GUILD, CHANNEL);
+  for (const [, filter] of calls) assert.equal(filter.serverID, GUILD);
+});
+
+test('concurrent operations for the same target execute serially', async () => {
+  const seen = [];
+  await Promise.all([
+    exclusive('test-target', async () => { seen.push(1); await Promise.resolve(); seen.push(2); }),
+    exclusive('test-target', async () => { seen.push(3); }),
+  ]);
+  assert.deepEqual(seen, [1, 2, 3]);
+});

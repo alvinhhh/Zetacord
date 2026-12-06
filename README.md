@@ -1,18 +1,52 @@
-<br/>
-<p align="center">
-  <h3 align="center">Multicord - THE Multipurpose Bot</h3>
+# Zetacord
 
-  <p align="center">
-    A simple utility Discord Bot I created for my own usage. It is currently in use by MCWipeout, since I don't have a vested interest in maintaining to code at this point. Feel free to add or change things. I may make a rehaul.
-    <br/>
-    <br/>
-    <a href="https://github.com/alvinhhh/Multicord/issues">Report Bug</a>
-    .
-    <a href="https://github.com/alvinhhh/Multicord/issues">Request Feature</a>
-  </p>
-</p>
+Zetacord is a Discord bot for a single community server. It carries forward [Multicord](https://github.com/alvinhhh/Multicord)’s moderation, support tickets, staff tools and Minecraft server information, with slash commands, private replies and games.
 
-![Contributors](https://img.shields.io/github/contributors/alvinhhh/Multicord?color=dark-green) ![Forks](https://img.shields.io/github/forks/alvinhhh/Multicord?style=social) ![Stargazers](https://img.shields.io/github/stars/alvinhhh/Multicord?style=social) ![Issues](https://img.shields.io/github/issues/alvinhhh/Multicord) ![License](https://img.shields.io/github/license/alvinhhh/Multicord) 
-## About The Project
+## Run the bot
 
-Over 40 commands and all the features you'll ever need for your Discord server. Down to incredibly niche items. Every bit is customizable.
+Use Node.js 22.16 or later. Install dependencies and create the local configuration in the repository root.
+
+```sh
+npm ci
+cp .env.example .env
+cp storage/config.example.json storage/config.json
+```
+
+1. Create or select the Zetacord application in the [Discord Developer Portal](https://discord.com/developers/applications). In its Bot settings, enable **Server Members Intent**. Enable **Message Content Intent** for prefix commands, message-content logging or ticket transcripts. The default prefix is `!`.
+2. In the application's Installation settings, use Guild Install with the `bot` and `applications.commands` scopes. Install it in the server you plan to configure. Give the bot View Channels, Send Messages, Embed Links, Read Message History and Add Reactions where it operates.
+3. Set `DISCORD_TOKEN`, `DISCORD_APPLICATION_ID` and `DISCORD_GUILD_ID` in `.env`. Enable Discord's Developer Mode to copy server, role and channel IDs. Set `MONGODB_URI` to a connection string **including the database name** for moderation history, channel locks and timed mutes.
+4. Fill in the server details and feature-specific IDs in `storage/config.json`. Store IDs as quoted strings. Leave optional values empty until you enable the corresponding feature.
+5. Run the following commands. Register again whenever the command definitions change. Registration replaces this application's command list in the configured server.
+
+```sh
+npm run register
+npm start
+```
+
+Open `/help` in the server. For a local check without Discord credentials, run `npm test` and `npm run register -- --dry-run`.
+
+## Commands and configuration
+
+| Feature | Commands and setup |
+| --- | --- |
+| Server information | `/help`, `/avatar`, `/userinfo`, `/serverinfo`, `/membercount`, `/botinfo`, `/ip`, `/store` and `/rules` reply privately. Set the address and links under `server`. The original prefix forms and lookup aliases still post to the channel. |
+| Suggestions and bugs | `/suggest` and `/bug` send the report to its configured review channel and acknowledge it privately. Members can vote on suggestions. Administrators can accept or deny a suggestion or mark a bug reviewed. Set `bugs`, `pending_suggestions`, `accepted_suggestions` and `denied_suggestions` under `channel`. |
+| Support tickets | `/ticket open` or a `/ticketembed` panel opens a private channel for general support, purchase support, ban appeals or player reports. Ticket actions include add, remove, rename, stafflock and close. Set `category.tickets`, `role.support`, `channel.tickets` and a staff-only `channel.ticketlogs`. Give the bot Manage Channels, Manage Roles, Read Message History and Attach Files where needed. |
+| Moderation | Warn, kick, ban, softban, unban, mute, unmute, purge, lock, unlock, history and clearhistory are slash commands. Configure MongoDB for moderation and `channel.logs` for the staff audit feed. Grant the Discord permissions for the actions you enable. Move the bot role above its moderation targets and any roles it manages. |
+| Staff publishing | Use `/message`, `/description`, `/embed`, `/image`, `/reaction` and `/polls` for channel posts. `/changelog` uses `channel.changelog`. `/directmessage` contacts a member. Set `client.owner` for the owner-only `/admin` and `/update` commands. |
+| Staff roles | `/grant` and `/revoke` change roles and log the action. `/movement` records promotions and demotions in `channel.movement`. |
+| Welcome and verification | Set `channel.welcome` for greetings. With `role.member` set, joining grants that role. Configure `channel.verification` to require a click on the `/verificationembed` panel instead. |
+| Role panels | `/notificationembed` posts four notification toggles in `channel.notification`. `/regionembed` posts EU, NA and AU buttons in `channel.timezone`. Configure the corresponding roles under `role`. Give the bot Manage Roles. |
+| Audit feed | `channel.logs` receives cached message edits and deletions. Restrict this channel to staff who should see content from the channels the bot monitors. |
+
+## Migrating Multicord
+
+Copy your existing configuration into `storage/config.json`. Environment variables take precedence over legacy `client.token`, `client.database` and `server.id`. Leave `client.prefix` empty to disable prefix commands. Personal settings, tokens and connection strings belong in the ignored local files.
+
+Use the original MongoDB database to retain case histories. Zetacord reads the existing `logs` collection. New timed mutes record their deadlines. Multicord kept pending timers in memory, so review any existing muted roles during the cutover. Leave `role.muted` empty for Discord timeouts or configure a muted role with appropriate channel overwrites.
+
+Existing tickets use the member ID in the channel topic under the tickets category. Keep the category and topics when migrating open tickets. Publish fresh panels when switching to a different Discord bot account. When reusing the same bot account, stop the old process before starting Zetacord.
+
+## License
+
+GPL-3.0. See [LICENSE](LICENSE).
