@@ -39,6 +39,17 @@ Open `/help` in the server. For a local check without Discord credentials, run `
 | Role panels | `/notificationembed` posts four notification toggles in `channel.notification`. `/regionembed` posts EU, NA and AU buttons in `channel.timezone`. Configure the corresponding roles under `role`. Give the bot Manage Roles. |
 | Audit feed | `channel.logs` receives cached message edits and deletions. Restrict this channel to staff who should see content from the channels the bot monitors. |
 
+## Games
+
+| Command | How to play |
+| --- | --- |
+| `/tictactoe opponent` | Invite another member to a public board. They have five minutes to accept. Players take turns choosing squares for up to fifteen minutes. |
+| `/trivia` | Answer three multiple-choice questions privately and see your score. A round stays open for ten minutes. |
+| `/daily` | Unscramble the word from its letters and clue. Submit privately with `/daily guess`. Everyone gets the same puzzle until midnight UTC. |
+| `/roll`, `/coinflip`, `/choose` | Roll up to 20 dice, flip a coin, or pick from a list. Set `share` to post the result to the channel. |
+
+Tic-tac-toe and trivia keep the current turn in the Discord message, so restarting Zetacord preserves a game until its deadline.
+
 ## Migrating Multicord
 
 Copy your existing configuration into `storage/config.json`. Environment variables take precedence over legacy `client.token`, `client.database` and `server.id`. Leave `client.prefix` empty to disable prefix commands. Personal settings, tokens and connection strings belong in the ignored local files.

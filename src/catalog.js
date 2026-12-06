@@ -4,6 +4,7 @@ const sections = [
   ['Moderation', require('./moderation')],
   ['Administration and staff', require('./administration')],
   ['Tickets', require('./tickets')],
+  ['Games and fun', require('./games')],
 ];
 
 const commands = new Map();
