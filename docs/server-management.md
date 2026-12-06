@@ -8,10 +8,10 @@ All responses are ephemeral and suppress mentions. Configuration fetches the ope
 
 | Command | Behavior |
 | --- | --- |
-| `/rolemenu create name channel mode transport [title]` | Create an unpublished menu. Mode is `single` or `many`; transport is `buttons` or `reactions`. |
+| `/rolemenu create name channel mode transport [title] [max-selections]` | Create an unpublished menu. Mode is `single`, `many`, `sticky` or `remove-only`; transport is `buttons` or `reactions`. Pick-many limits range from 1 to 20, default 20. |
 | `/rolemenu option name role [label] [emoji] [requires] [excludes] [joinable]` | Add/update a role option. Requirements/exclusions accept up to ten space-separated role IDs each. Reaction options require a Unicode emoji or an emoji from this server. |
 | `/rolemenu remove-option name role` | Unlist an option without changing members' current roles. |
-| `/rolemenu publish name` | Send controls, bind their message ID and retire the previous binding. |
+| `/rolemenu publish name [max-selections]` | Send controls, bind their message ID and retire the previous binding. Optionally set/update a pick-many limit without replacing the menu or its options. |
 | `/rolemenu list`, `/rolemenu remove name` | List menu state or remove configuration. Removing a menu retains existing member roles. |
 | `/rank list`, `/rank join role`, `/rank leave role` | Discover/join/leave options explicitly marked joinable, using the same menu policy. |
 | `/servermanage autorole set role seconds` | Assign a safe role after a delay of 1–604,800 seconds following future human joins. |
@@ -25,7 +25,20 @@ All responses are ephemeral and suppress mentions. Configuration fetches the ope
 
 There are at most 20 menus, 20 options per menu, 20 autoroles and 20 milestones. Each option role belongs to one menu. Option edits invalidate the published binding until an administrator publishes again. Controls on replaced, removed or unpublished messages are inert. Failed deletion of an old panel does not reactivate it. Menu removal remains available when its channel has been deleted.
 
-Buttons toggle their option; a separate button clears the menu's roles. Reaction add/remove requests add/remove the corresponding role. In single mode, choosing an option removes the other roles from that menu; unrelated roles are preserved. Reaction marks are not synchronized after single-choice changes, so the member's actual roles are authoritative. Reaction rejections are silent; buttons and rank commands return an error.
+Menu modes apply to buttons, reactions and joinable rank commands:
+
+| Mode | Behavior |
+| --- | --- |
+| `single` | Buttons toggle a role. Selecting another option removes the menu's other roles. Reaction add/remove events grant/relinquish the option. |
+| `many` | Buttons toggle independent options. Reaction add/remove events grant/relinquish an option. The maximum applies to currently held options from this menu, including roles granted manually; unrelated roles do not count. |
+| `sticky` | Buttons and adding a reaction only grant the option. Repeated clicks and removing a reaction retain the role. No clear button is published; crafted clear controls and `/rank leave` are rejected. |
+| `remove-only` | Clicking an option or adding its reaction only relinquishes it. An unheld option is never granted. Removing a reaction does nothing. `/rank join` is rejected; `/rank leave` remains available. |
+
+Single, pick-many and remove-only buttons also include **Clear roles**, subject to prerequisites. Unrelated roles are preserved in every mode. Reaction marks are not synchronized after role changes; the member's actual roles are authoritative. A rejected reaction selection can leave its reaction mark present, so remove and add the reaction again after making room. Reaction rejections are silent; buttons and rank commands return an error.
+
+Set a pick-many cap during creation or with `/rolemenu publish name max-selections`. Republishing binds the cap and controls together and invalidates old controls. Omitting the option retains the saved cap; menus created before this setting retain the previous maximum of 20 options. Lowering a cap never removes existing member roles. Members above the cap can relinquish roles but cannot gain another menu option until they make room. Caps are checked under the existing per-member lock, including simultaneous button, reaction and rank requests.
+
+Sticky means add-only through these controls, rather than permanent ownership: staff can still remove the role, and the member can use the control to regain it afterwards. The bot does not restore it automatically after a member leaves/rejoins. Remove-only does not strip roles automatically. Changing a menu's mode or channel still requires removing and recreating its configuration; existing member roles are retained.
 
 Prerequisites require all listed roles; exclusions forbid any listed role. The prospective result is checked against every held option across all configured menus. Leaving a role required by another held option is blocked. These conditions are enforced during menu/rank actions, not continuously after moderator changes. Rank commands require a published menu and access to its channel. Menus are limited to public, non-NSFW text/announcement channels where `@everyone` has view/history permission and no overwrite denies either permission. Threads are excluded.
 

@@ -240,7 +240,7 @@ async function deliverForms(client, guild, context, now) {
 
 async function refreshCounters(guild, context, now) {
   const { db } = context;
-  const counters = db.prepare('SELECT * FROM mt_counters WHERE guild_id=? AND updated_ms<=?').all(guild.id, now - 600000);
+  const counters = db.prepare('SELECT * FROM mt_counters WHERE guild_id=? AND updated_ms<=? ORDER BY updated_ms,kind LIMIT 4').all(guild.id, now - 600000);
   const snapshot={};
   for (const row of counters) {
     // Advance before the API call so failures do not trigger rapid rename retries.
@@ -249,9 +249,14 @@ async function refreshCounters(guild, context, now) {
       const channel = await freshChannel(guild, row.channel_id);
       const bot = await freshMember(guild, guild.client.user.id);
       if (channel?.type !== ChannelType.GuildVoice || !has(channel, bot, P.ViewChannel, P.ManageChannels)) continue;
-      const style=db.prepare('SELECT * FROM mt_counter_styles WHERE guild_id=? AND kind=?').get(guild.id,row.kind);
-      const name=counterName(row.kind,await metric(row.kind,guild,style?.role_id,snapshot),style);
-      if (name && channel.name !== name) await channel.setName(name, 'Server statistics counter');
+      const style = db.prepare('SELECT * FROM mt_counter_styles WHERE guild_id=? AND kind=?').get(guild.id, row.kind);
+      const source = db.prepare('SELECT source FROM mt_counter_sources WHERE guild_id=? AND kind=?').get(guild.id, row.kind);
+      const kind = row.kind.split(':', 1)[0];
+      const value = await metric(kind, guild, style?.role_id, snapshot, source?.source);
+      const name = counterName(kind, value, style);
+      const current = db.prepare('SELECT 1 FROM mt_counters WHERE guild_id=? AND kind=? AND channel_id=? AND updated_ms=?')
+        .get(guild.id, row.kind, channel.id, now);
+      if (current && name && channel.name !== name) await channel.setName(name, 'Server statistics counter');
     } catch { /* Retry at the next scheduled update, respecting Discord rename limits. */ }
   }
 }

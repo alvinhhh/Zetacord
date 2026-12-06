@@ -107,9 +107,9 @@ data.addSubcommandGroup((group) => {
 data.addSubcommand((s) =>
   s
     .setName('lyrics')
-    .setDescription('Read lyrics or notes supplied with a server library track')
+    .setDescription('Read lyrics for the playing track or a named library recording')
     .addStringOption((o) =>
-      o.setName('track').setDescription('Library track name').setRequired(true).setMaxLength(100),
+      o.setName('track').setDescription('Library track name. Omit for the current song.').setMaxLength(100),
     ),
 );
 
@@ -190,9 +190,11 @@ const mediaHosts = new Set([
 function queryFor(input, library = {}, search = 'scsearch') {
   const value = input?.trim();
   if (!value || value.length > 300) fail('Enter a song title or provider link (up to 300 characters).');
-  if (value.startsWith('library:')) {
-    const key = value.slice(8).trim();
-    if (!Object.hasOwn(library, key)) fail('Unknown library track. Use /music library.');
+  const prefixed = value.startsWith('library:');
+  const title = prefixed ? value.slice(8).trim() : value;
+  const key = Object.hasOwn(library, title) ? title : Object.keys(library).find(k => k.toLowerCase() === title.toLowerCase());
+  if (prefixed || key !== undefined) {
+    if (key === undefined) fail('Unknown library track. Use /music library.');
     const source = library[key];
     if (typeof source !== 'string' || !/^https?:\/\//i.test(source))
       fail('Configure an HTTP audio source for this library track.');
@@ -248,6 +250,11 @@ async function act(i, c, action, args) {
             .prepare('SELECT title FROM music_history WHERE guild=? ORDER BY id DESC LIMIT 10')
             .all(guild.id);
     return rows.map((r, n) => `${n + 1}. ${r.title.slice(0, 130)}`).join('\n') || 'No tracks saved yet.';
+  }
+  if (action === 'search' && args.query?.trim()) {
+    const query = args.query.trim().toLowerCase().replace(/^library:/, '');
+    const matches = Object.keys(library).filter(name => name.toLowerCase().includes(query)).slice(0, 5);
+    if (matches.length) return matches.map(name => 'library:' + name).join('\n').slice(0, 1900);
   }
   const manager = c.musicManager || managers.get(c.client);
   if (!manager?.nodeManager.leastUsedNodes().length)
@@ -471,6 +478,40 @@ async function playlist(i, c, action) {
   }
   return 'Queued ' + completed + ' of ' + rows.length + ' playlist entries.';
 }
+async function lyrics(i, c, key) {
+  const notes = c.config.integrations?.musicLyrics || {};
+  const noteFor = name => Object.hasOwn(notes, name) && typeof notes[name] === 'string' && notes[name].trim();
+  if (key) {
+    const supplied = noteFor(key);
+    if (!supplied) fail('No lyrics are available for that library track.');
+    return supplied.slice(0, 50000);
+  }
+  const manager = c.musicManager || managers.get(c.client);
+  const player = manager?.getPlayer(i.guild.id);
+  if (!i.member.voice?.channelId || i.member.voice.channelId !== player?.voiceChannelId)
+    fail('Join the voice channel where Zetacord is playing to read the current lyrics.');
+  const track = player.queue.current;
+  if (!track) fail('Nothing is playing.');
+  const library = c.config.integrations?.musicLibrary || {};
+  const entry = Object.keys(library).find(name => library[name] === track.info?.uri);
+  const supplied = entry && noteFor(entry);
+  if (supplied) return supplied.slice(0, 50000);
+
+  let result;
+  try {
+    result = await player.getCurrentLyrics();
+  } catch {
+    fail('The audio node could not retrieve lyrics. Check its lyrics plugin and provider.');
+  }
+  if (i.member.voice?.channelId !== player.voiceChannelId || manager.getPlayer(i.guild.id) !== player)
+    fail('Join the voice channel where Zetacord is playing to read the current lyrics.');
+  if (player.queue.current !== track) fail('The song changed during lookup. Try again.');
+  if (typeof result?.text === 'string' && result.text.trim()) return result.text.slice(0, 50000);
+  const lines = Array.isArray(result?.lines) ? result.lines : [];
+  const text = lines.slice(0, 1500).map(row => typeof row?.line === 'string' ? row.line.slice(0, 1000) : '').join('\n').trim();
+  if (!text) fail('No lyrics are available for the current song.');
+  return text.slice(0, 50000);
+}
 const command = {
   data,
   async execute(i, c) {
@@ -482,13 +523,8 @@ const command = {
       });
     }
     if (i.options.getSubcommand() === 'lyrics') {
-      const key = i.options.getString('track', true);
-      const notes = c.config.integrations?.musicLyrics || {};
-      if (!Object.hasOwn(notes, key) || typeof notes[key] !== 'string' || !notes[key].trim())
-        fail('No lyrics are available for that library track.');
-      return i.editReply({
-        files: [{ attachment: Buffer.from(notes[key].slice(0, 50000)), name: 'lyrics.txt' }],
-      });
+      const text = await lyrics(i, c, i.options.getString('track'));
+      return i.editReply({ files: [{ attachment: Buffer.from(text), name: 'lyrics.txt' }] });
     }
     const result = await operate(i, c, i.options.getSubcommand(), {
       query: i.options.getString('query'),
@@ -511,6 +547,7 @@ const aliases = {
   pt: 'playtop',
 };
 const standalone = new Set([
+  'lyrics',
   'play',
   'playtop',
   'join',
@@ -534,6 +571,23 @@ async function message(m, c) {
   let action = words.shift().toLowerCase();
   if (action === 'music') action = (words.shift() || 'now').toLowerCase();
   else if (!standalone.has(action)) return false;
+  if (action === 'lyrics') {
+    let content;
+    try {
+      const text = await lyrics(m, c, words.join(' ') || null);
+      try {
+        await m.author.send({ files: [{ attachment: Buffer.from(text), name: 'lyrics.txt' }] });
+        content = 'Sent the lyrics by DM.';
+      } catch {
+        content = 'I couldn’t deliver the DM. Use /music lyrics for a private reply.';
+      }
+    } catch (error) {
+      if (!error.expose) throw error;
+      content = error.message;
+    }
+    await m.channel.send({ content, allowedMentions: { parse: [] } });
+    return true;
+  }
   if (action === 'loopqueue') words.splice(0, words.length, 'queue');
   if (action === 'replay') words.splice(0, words.length, '0');
   action = Object.hasOwn(aliases, action) ? aliases[action] : action;

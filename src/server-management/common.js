@@ -107,6 +107,8 @@ function init(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS sm_menus (guild TEXT NOT NULL, name TEXT NOT NULL, channel TEXT NOT NULL,
       title TEXT NOT NULL, mode TEXT NOT NULL, transport TEXT NOT NULL, message TEXT, PRIMARY KEY(guild,name));
+    CREATE TABLE IF NOT EXISTS sm_menu_limits (guild TEXT NOT NULL, name TEXT NOT NULL,
+      max_selections INTEGER NOT NULL CHECK(max_selections BETWEEN 1 AND 20), PRIMARY KEY(guild,name));
     CREATE TABLE IF NOT EXISTS sm_options (guild TEXT NOT NULL, menu TEXT NOT NULL, role TEXT NOT NULL,
       label TEXT NOT NULL, emoji TEXT, required TEXT NOT NULL, excluded TEXT NOT NULL, joinable INTEGER NOT NULL,
       PRIMARY KEY(guild,menu,role));

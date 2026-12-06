@@ -1,6 +1,7 @@
 'use strict';
 
 const { randomUUID } = require('node:crypto');
+const calendar = require('./calendar');
 const initialized = new WeakSet();
 function init(db) {
   if (initialized.has(db)) return;
@@ -12,6 +13,7 @@ function init(db) {
     PRIMARY KEY(guild_id, kind, name)
   );
   CREATE INDEX IF NOT EXISTS automation_due ON automation_rules(next_ms) WHERE interval_ms > 0;
+  CREATE INDEX IF NOT EXISTS automation_scheduled_due ON automation_rules(next_ms) WHERE next_ms > 0;
   CREATE TABLE IF NOT EXISTS automation_cooldowns (
     guild_id TEXT NOT NULL, scope TEXT NOT NULL, next_ms INTEGER NOT NULL,
     PRIMARY KEY(guild_id, scope)
@@ -30,6 +32,11 @@ function store(db) {
       return db.prepare('SELECT * FROM automation_rules WHERE guild_id=? AND kind=? ORDER BY name').all(guild, kind).map(decode);
     },
     put(guild, kind, name, actor, data, interval = 0, now = Date.now()) {
+      if (data.calendar) {
+        if (kind !== 'timedpost' || interval) throw Object.assign(new Error('Calendar schedules apply only to timed posts and cannot include an interval.'), { expose: true });
+        data = { ...data, calendar: calendar.normalize(data.calendar) };
+      }
+      const next = data.calendar ? calendar.next(data.calendar, now) : interval ? now + interval : 0;
       const existing = this.get(guild, kind, name);
       if (!existing && this.list(guild, kind).length >= 100) {
         throw Object.assign(new Error('Remove a rule first. The limit is 100 per feature per server.'), { expose: true });
@@ -38,20 +45,21 @@ function store(db) {
         VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(guild_id,kind,name) DO UPDATE SET
         actor_id=excluded.actor_id,data=excluded.data,next_ms=excluded.next_ms,interval_ms=excluded.interval_ms,
         revision=excluded.revision,last_error=NULL`)
-        .run(guild, kind, name, actor, JSON.stringify(data), interval ? now + interval : 0, interval, randomUUID());
+        .run(guild, kind, name, actor, JSON.stringify(data), next, interval, randomUUID());
     },
     remove(guild, kind, name) {
       return db.prepare('DELETE FROM automation_rules WHERE guild_id=? AND kind=? AND name=?').run(guild, kind, name).changes;
     },
     due(now, guild) {
-      return db.prepare(`SELECT * FROM automation_rules WHERE interval_ms>0 AND next_ms<=? AND guild_id=?
+      return db.prepare(`SELECT * FROM automation_rules WHERE next_ms>0 AND next_ms<=? AND guild_id=?
         ORDER BY next_ms,kind,name LIMIT 20`).all(now, guild).map(decode);
     },
     claim(row, now) {
-      // Advance before the Discord call. A restart skips an uncertain delivery instead of repeating it.
+      // Advance before the Discord call. Calendar schedules jump directly to the next future local time.
+      const next = row.data.calendar ? calendar.next(row.data.calendar, now) : now + row.interval_ms;
       return db.prepare(`UPDATE automation_rules SET next_ms=?,last_error=NULL
         WHERE guild_id=? AND kind=? AND name=? AND next_ms=? AND revision=?`)
-        .run(now + row.interval_ms, row.guild_id, row.kind, row.name, row.next_ms, row.revision).changes > 0;
+        .run(next, row.guild_id, row.kind, row.name, row.next_ms, row.revision).changes > 0;
     },
     current(row) {
       const live = this.get(row.guild_id, row.kind, row.name);

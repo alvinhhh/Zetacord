@@ -15,13 +15,13 @@ These tools use the shared `node:sqlite` `DatabaseSync` connection in `context.d
 | `/servertools starboard set channel threshold`, `starboard off` | Configure or disable starred message links. |
 | `/servertools forms create name prompt channel`, `forms remove name` | Create/update or remove a staff form. |
 | `/servertools voice set lobby limit`, `voice off` | Configure a join-to-create voice lobby or stop room creation. |
-| `/servertools counter set kind channel`, `counter remove kind` | Rename an existing voice channel with a member, bot, human, role membership, channel type, role, emoji, sticker or boost count. A custom name accepts `{count}` with plain, grouped or compact numbers. |
+| `/servertools counter set kind channel`, `counter remove kind` | Display Discord membership, channels, roles, boosts, emoji, stickers or external metrics in a voice channel name. Use `counter list` to see configured channels. |
 
 All command acknowledgments are ephemeral. Configuration requires a freshly fetched member with **Manage Server**. Selecting a channel also requires the operator's **View Channel** and **Manage Channels** there. Discord's default slash-command permission setting is supplemented by these runtime checks. These tools never assign roles or give room creators extra permissions.
 
 ## Event integration
 
-Add `require('./member-tools')` as a feature in the catalog. The feature exports:
+The registered member-tools module exports the following hooks.
 
 ```js
 { commands, init, message, tick, reaction, reactionRemove, voiceStateUpdate, component }
@@ -29,7 +29,7 @@ Add `require('./member-tools')` as a feature in the catalog. The feature exports
 
 Each command exports `{ data, execute(interaction, context) }`. The existing interaction dispatcher can route both slash commands and modal submissions through the feature's `component`. It returns `false` for unrelated interactions and `true` for recognized form submissions.
 
-Forward these events after the application's configured-server check:
+Zetacord forwards these events after checking the configured server.
 
 - `MessageCreate` → `message(message, context)`, in addition to existing message handling.
 - `MessageReactionAdd` → `reaction(reaction, user, context)`.
@@ -52,6 +52,10 @@ Required gateway intents: `Guilds`, `GuildMessages`, `MessageContent`, `GuildMes
 **Voice rooms.** The bot needs view/connect/move-member/manage-channel permissions in the lobby and sufficient permission to create channels in its category. New rooms copy the lobby's explicit permission overwrites, parent category and configured member limit. No owner-specific overwrite is added. A returning owner reuses their tracked room only if they still have view/connect access there. The system creates at most 25 tracked rooms per server, with a one-minute creation cooldown per owner. Only tracked, empty voice rooms are deleted, after a minimum 30-second age; lobby and unrelated channels are never deleted. Both channel member and guild voice-state caches must report the room empty. Keep Guild Voice States enabled so those caches are maintained. Missing access preserves ownership records; confirmed channel deletion releases them. Stopping creation leaves occupied rooms intact and continues empty-room cleanup.
 
 **Counters.** Counter channels must be existing guild voice channels, separate from the lobby and tracked temporary rooms. The bot needs view/manage-channel permissions. Removing a counter stops renames and retains the channel and its last name. The members count includes bots; the channels count includes categories and excludes active/archived threads not returned by the guild-channel endpoint; the roles count includes `@everyone` and managed roles. This feature does not create counters or change connect permissions.
+
+Use `slot` to add another channel for the same metric. Omitting it selects the original channel for that kind. Each server supports 25 counter channels. A name template accepts `{count}` with plain, grouped, or compact notation. For example, use `kind:role` and one named slot per region to display regional membership.
+
+External counters take a public source. Use `github-stars` with an owner/repository, `steam-players` with an app ID, `bluesky-followers` with a handle, or `youtube-subs` with a channel ID. Subscriber counts use a YouTube Data API key from `YOUTUBE_DATA_API_KEY` and reflect the publicly reported, rounded count. When a service is unavailable or hides its count, the channel keeps the previous name.
 
 All automated sends suppress mentions, including mentions in user-supplied reminder, AFK or form text.
 

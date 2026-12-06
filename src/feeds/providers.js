@@ -190,4 +190,4 @@ async function entries(kind, account, config, env = process.env, fetchImpl = fet
     )
     .map((p) => result(p.stream.start_time, p.stream_title, 'https://kick.com/' + p.slug));
 }
-module.exports = { entries, validate, xmlEntries, kinds: Object.keys(rules) };
+module.exports = { entries, validate, xmlEntries, request, kinds: Object.keys(rules) };

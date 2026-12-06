@@ -404,3 +404,41 @@ test('statistics rename only configured voice channels and throttle updates', as
   await tools.tick(w.client, w.context, now + 600001);
   assert.deepEqual(w.renamed, ['Members: 12', 'Members: 13']);
 });
+
+test('named counters coexist with the original slot and stop independently', async t => {
+  const w = world();
+  t.after(() => w.db.close());
+  const run = (sub, values) => command('servertools').execute(w.interaction(sub, values, 'admin', 'counter'), w.context);
+  for (const id of ['one', 'two', 'external']) w.channel(id, ChannelType.GuildVoice);
+  await run('set', { kind: 'members', channel: 'one' });
+  await run('set', { kind: 'members', channel: 'two', slot: 'lobby', template: 'Lobby · {count}' });
+  await run('set', { kind: 'github-stars', channel: 'external', source: 'discordjs/discord.js' });
+  const list = w.interaction('list', {}, 'admin', 'counter');
+  await command('servertools').execute(list, w.context);
+  assert.match(list.responses[0].content, /members:lobby · <#two>/);
+  assert.equal(w.db.prepare('SELECT source FROM mt_counter_sources').get().source, 'discordjs/discord.js');
+  await assert.rejects(run('set', { kind: 'github-stars', channel: 'external', source: 'https://example.org' }), /valid public source/);
+  await run('remove', { kind: 'github-stars' });
+  await tools.tick(w.client, w.context);
+  assert.deepEqual(w.renamed.sort(), ['Lobby · 12', 'Members: 12']);
+  await run('remove', { kind: 'members', slot: 'lobby' });
+  assert.equal(w.db.prepare('SELECT channel_id FROM mt_counters').get().channel_id, 'one');
+  assert.equal(w.db.prepare('SELECT count(*) AS n FROM mt_counter_sources').get().n, 0);
+});
+
+test('provider counters validate visible numeric counts and keep the YouTube key out of the URL', async () => {
+  const { externalMetric } = require('../src/member-tools/counters');
+  const source = 'UC' + 'a'.repeat(22);
+  await assert.rejects(externalMetric('youtube-subs', source, {}), /Configure YOUTUBE/);
+  const env = { YOUTUBE_DATA_API_KEY: 'fixture' };
+  const result = await externalMetric('youtube-subs', source, env, async (url, options) => {
+    assert.ok(!url.includes('fixture'));
+    assert.equal(options.headers['X-Goog-Api-Key'], 'fixture');
+    return JSON.stringify({ items: [{ statistics: { subscriberCount: '1500', hiddenSubscriberCount: false } }] });
+  });
+  assert.equal(result, 1500);
+  for (const stats of [{ hiddenSubscriberCount: true, subscriberCount: '1500' }, {}])
+    await assert.rejects(externalMetric('youtube-subs', source, env, async () => JSON.stringify({ items: [{ statistics: stats }] })), /public count/);
+  await assert.rejects(externalMetric('steam-players', '440', {}, async () => '{"response":{"result":0}}'), /public count/);
+  assert.equal(await externalMetric('github-stars', 'a/b', {}, async () => '{"stargazers_count":0}'), 0);
+});

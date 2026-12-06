@@ -1,4 +1,6 @@
 const { ChannelType } = require('discord.js');
+const { request } = require('../feeds/providers');
+const { fail } = require('./store');
 const labels = {
   members: 'Members',
   humans: 'People',
@@ -13,12 +15,58 @@ const labels = {
   tier: 'Boost level',
   emojis: 'Emojis',
   stickers: 'Stickers',
+  'github-stars': 'GitHub stars',
+  'steam-players': 'Steam players',
+  'bluesky-followers': 'Bluesky followers',
+  'youtube-subs': 'YouTube subscribers',
 };
 const choices = Object.entries(labels).map(([value, name]) => ({ name, value }));
-async function metric(kind, guild, roleId, snapshot) {
+const sourcePatterns = {
+  'github-stars': /^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_][a-z0-9._-]{0,99}$/i,
+  'steam-players': /^[1-9]\d{0,9}$/,
+  'bluesky-followers': /^(?:[a-z0-9-]+\.)+[a-z]{2,}$/i,
+  'youtube-subs': /^UC[\w-]{22}$/,
+};
+function validateSource(kind, source, env = process.env) {
+  if (!Object.hasOwn(sourcePatterns, kind)) {
+    if (source) fail('This counter uses Discord data. Leave source empty.');
+    return;
+  }
+  if (typeof source !== 'string' || source.length > 150 || !sourcePatterns[kind].test(source))
+    fail('Enter a valid public source ID or handle for this counter.');
+  if (kind === 'youtube-subs' && !env.YOUTUBE_DATA_API_KEY) fail('Configure YOUTUBE_DATA_API_KEY for subscriber counts.');
+}
+function counterKey(kind, slot) {
+  if (!Object.hasOwn(labels, kind)) fail('Unknown counter kind.');
+  if (!slot) return kind;
+  if (!/^[a-z0-9-]{1,20}$/.test(slot)) fail('Use up to 20 lowercase letters, digits or hyphens for the slot.');
+  return kind + ':' + slot;
+}
+async function externalMetric(kind, source, env = process.env, read = request) {
+  validateSource(kind, source, env);
+  let value;
+  if (kind === 'github-stars') {
+    value = JSON.parse(await read('https://api.github.com/repos/' + source, { headers: { 'User-Agent': 'Zetacord' } })).stargazers_count;
+  } else if (kind === 'steam-players') {
+    const data = JSON.parse(await read('https://api.steampowered.com/ISteamUserStats/GetNumberOfCurrentPlayers/v1/?appid=' + source));
+    if (data.response?.result === 1) value = data.response.player_count;
+  } else if (kind === 'bluesky-followers') {
+    value = JSON.parse(await read('https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor=' + encodeURIComponent(source))).followersCount;
+  } else if (kind === 'youtube-subs') {
+    const data = JSON.parse(await read('https://www.googleapis.com/youtube/v3/channels?part=statistics&id=' + source, {
+      headers: { 'X-Goog-Api-Key': env.YOUTUBE_DATA_API_KEY },
+    }));
+    const stats = data.items?.[0]?.statistics;
+    if (stats?.hiddenSubscriberCount === false && /^\d+$/.test(stats.subscriberCount)) value = Number(stats.subscriberCount);
+  }
+  if (!Number.isSafeInteger(value) || value < 0) throw new Error('The provider did not supply a public count.');
+  return value;
+}
+async function metric(kind, guild, roleId, snapshot, source) {
   function load(key, get) {
     return (snapshot[key] ??= get());
   }
+  if (Object.hasOwn(sourcePatterns, kind)) return load(kind + ':' + source, () => externalMetric(kind, source));
   if (kind === 'members') return guild.memberCount;
   if (['humans', 'bots', 'role'].includes(kind)) {
     const members = await load('members', () => guild.members.fetch());
@@ -54,4 +102,4 @@ function counterName(kind, value, style) {
         }).format(value);
   return (style?.template || labels[kind] + ': {count}').replaceAll('{count}', count).slice(0, 100);
 }
-module.exports = { choices, metric, counterName };
+module.exports = { choices, metric, counterName, counterKey, validateSource, externalMetric };

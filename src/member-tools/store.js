@@ -47,6 +47,8 @@ function init(db) {
       guild_id TEXT NOT NULL, owner_id TEXT NOT NULL, channel_id TEXT NOT NULL UNIQUE,
       lobby_id TEXT NOT NULL, created_ms INTEGER NOT NULL, PRIMARY KEY (guild_id, owner_id)
     );
+    CREATE TABLE IF NOT EXISTS mt_counter_sources (
+      guild_id TEXT, kind TEXT, source TEXT NOT NULL, PRIMARY KEY(guild_id,kind));
     CREATE TABLE IF NOT EXISTS mt_counter_styles (
       guild_id TEXT,kind TEXT,template TEXT,notation TEXT,role_id TEXT,PRIMARY KEY(guild_id,kind));
     CREATE TABLE IF NOT EXISTS mt_counters (

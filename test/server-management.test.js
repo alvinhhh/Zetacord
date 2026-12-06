@@ -204,6 +204,157 @@ test('reaction add/remove and joinable ranks share menu policy', async t => {
   s.db.prepare('UPDATE sm_options SET joinable=0').run();
   await assert.rejects(roles.rank(s.interaction('join', { role: ids.first }, null, s.user), s.ctx), /not a joinable/);
 });
+
+function menuButton(s, role = ids.first, clear = false, message) {
+  const interaction = s.interaction('', {}, null, s.user);
+  interaction.customId = clear ? 'sm:clear:colors' : `sm:role:colors:${role}`;
+  interaction.message = { id: message || s.db.prepare('SELECT message FROM sm_menus WHERE name=?').get('colors').message, channelId: ids.channel };
+  return interaction;
+}
+function menuReaction(s, emoji = '🌟', message) {
+  return { message: { guild: s.guild, id: message || s.db.prepare('SELECT message FROM sm_menus WHERE name=?').get('colors').message, channelId: ids.channel }, emoji: { name: emoji } };
+}
+test('menu modes and pick-many limits serialize on the existing create and publish routes', async t => {
+  const s = setup(t); const definition = feature.commands[0].data.toJSON();
+  const create = definition.options.find(option => option.name === 'create');
+  assert.deepEqual(create.options.find(option => option.name === 'mode').choices.map(choice => choice.value), ['single', 'many', 'sticky', 'remove-only']);
+  assert.ok(definition.options.find(option => option.name === 'publish').options.some(option => option.name === 'max-selections'));
+  await roles.configure(s.interaction('create', { name: 'colors', channel: ids.channel, mode: 'many', transport: 'buttons', 'max-selections': 1 }), s.ctx);
+  assert.equal(s.db.prepare('SELECT max_selections FROM sm_menu_limits').get().max_selections, 1);
+  feature.init(s.db);
+  assert.equal(s.db.prepare('SELECT max_selections FROM sm_menu_limits').get().max_selections, 1);
+  for (const value of [0, 21, 1.5]) await assert.rejects(roles.configure(s.interaction('publish', { name: 'colors', 'max-selections': value }), s.ctx), /maximum/);
+  await assert.rejects(roles.configure(s.interaction('create', { name: 'sticky', channel: ids.channel, mode: 'sticky', transport: 'buttons', 'max-selections': 1 }), s.ctx), /pick-many/);
+});
+test('existing menu rows and default pick-many behavior survive adding the limits table', async t => {
+  const s = setup(t); s.addMenu();
+  const previous = { ...s.db.prepare('SELECT * FROM sm_menus').get() };
+  s.db.exec('DROP TABLE sm_menu_limits'); feature.init(s.db);
+  assert.deepEqual({ ...s.db.prepare('SELECT * FROM sm_menus').get() }, previous);
+  await feature.component(menuButton(s, ids.first), s.ctx);
+  await feature.component(menuButton(s, ids.second), s.ctx);
+  assert.ok(s.user.roles.cache.has(ids.first) && s.user.roles.cache.has(ids.second));
+  assert.match(await roles.configure(s.interaction('list'), s.ctx), /max 20/);
+});
+test('sticky buttons only grant, omit clear and cannot be bypassed through rank leave or crafted clear', async t => {
+  const s = setup(t); s.addMenu('colors', 'sticky');
+  s.user.roles.cache.set(ids.base, s.roleMap.get(ids.base));
+  await roles.configure(s.interaction('publish', { name: 'colors' }), s.ctx);
+  assert.equal(s.sends.at(-1).payload.components.flatMap(row => row.toJSON().components).some(button => button.custom_id.startsWith('sm:clear:')), false);
+  await Promise.all([feature.component(menuButton(s), s.ctx), feature.component(menuButton(s), s.ctx)]);
+  assert.ok(s.user.roles.cache.has(ids.first));
+  const clear = menuButton(s, null, true); await feature.component(clear, s.ctx);
+  assert.match(clear.outputs.at(-1).content, /only grants/);
+  assert.ok(s.user.roles.cache.has(ids.first));
+  await assert.rejects(roles.rank(s.interaction('leave', { role: ids.first }, null, s.user), s.ctx), /only grants/);
+  await roles.rank(s.interaction('join', { role: ids.second }, null, s.user), s.ctx);
+  assert.ok(s.user.roles.cache.has(ids.second) && s.user.roles.cache.has(ids.base));
+});
+test('remove-only buttons and ranks relinquish roles without ever granting an unheld option', async t => {
+  const s = setup(t); s.addMenu('colors', 'remove-only');
+  s.user.roles.cache.set(ids.first, s.roleMap.get(ids.first)); s.user.roles.cache.set(ids.base, s.roleMap.get(ids.base));
+  await feature.component(menuButton(s), s.ctx); assert.equal(s.user.roles.cache.has(ids.first), false);
+  await feature.component(menuButton(s), s.ctx); assert.equal(s.user.roles.cache.has(ids.first), false);
+  await assert.rejects(roles.rank(s.interaction('join', { role: ids.second }, null, s.user), s.ctx), /only removes/);
+  s.user.roles.cache.set(ids.second, s.roleMap.get(ids.second));
+  await roles.rank(s.interaction('leave', { role: ids.second }, null, s.user), s.ctx);
+  assert.equal(s.user.roles.cache.has(ids.second), false);
+  s.user.roles.cache.set(ids.first, s.roleMap.get(ids.first)); s.user.roles.cache.set(ids.second, s.roleMap.get(ids.second));
+  await feature.component(menuButton(s, null, true), s.ctx);
+  assert.ok(!s.user.roles.cache.has(ids.first) && !s.user.roles.cache.has(ids.second) && s.user.roles.cache.has(ids.base));
+});
+test('sticky and remove-only reaction add/remove events retain their one-way behavior', async t => {
+  for (const mode of ['sticky', 'remove-only']) {
+    const s = setup(t); s.addMenu('colors', mode, 'reactions', [{ role: ids.first, emoji: '🌟' }]);
+    if (mode === 'remove-only') s.user.roles.cache.set(ids.first, s.roleMap.get(ids.first));
+    const reaction = menuReaction(s);
+    await feature.reaction(reaction, s.user.user, s.ctx);
+    assert.equal(s.user.roles.cache.has(ids.first), mode === 'sticky');
+    await feature.reactionRemove(reaction, s.user.user, s.ctx);
+    assert.equal(s.user.roles.cache.has(ids.first), mode === 'sticky');
+    await feature.reaction(reaction, s.user.user, s.ctx);
+    assert.equal(s.user.roles.cache.has(ids.first), mode === 'sticky');
+    if (mode === 'remove-only') {
+      s.user.roles.cache.set(ids.first, s.roleMap.get(ids.first));
+      await feature.reactionRemove(reaction, s.user.user, s.ctx);
+      assert.ok(s.user.roles.cache.has(ids.first));
+    }
+  }
+});
+test('pick-many cap serializes actual button selections and is shared with ranks and clear', async t => {
+  const s = setup(t); s.addMenu();
+  await roles.configure(s.interaction('publish', { name: 'colors', 'max-selections': 1 }), s.ctx);
+  assert.match(s.sends.at(-1).payload.embeds[0].description, /up to 1/);
+  const first = menuButton(s), second = menuButton(s, ids.second);
+  await Promise.all([feature.component(first, s.ctx), feature.component(second, s.ctx)]);
+  assert.equal([ids.first, ids.second].filter(id => s.user.roles.cache.has(id)).length, 1);
+  assert.ok([first, second].some(interaction => /at most 1/.test(interaction.outputs.at(-1).content)));
+  await feature.component(menuButton(s, null, true), s.ctx);
+  await roles.rank(s.interaction('join', { role: ids.second }, null, s.user), s.ctx);
+  await assert.rejects(roles.rank(s.interaction('join', { role: ids.first }, null, s.user), s.ctx), /at most 1/);
+});
+test('pick-many cap rejects reaction over-selection and permits selecting again after relinquishing', async t => {
+  const s = setup(t); s.addMenu('colors', 'many', 'reactions', [{ role: ids.first, emoji: '🌟' }, { role: ids.second, emoji: '🌙' }]);
+  await roles.configure(s.interaction('publish', { name: 'colors', 'max-selections': 1 }), s.ctx);
+  await Promise.all([feature.reaction(menuReaction(s), s.user.user, s.ctx), feature.reaction(menuReaction(s, '🌙'), s.user.user, s.ctx)]);
+  assert.ok(s.user.roles.cache.has(ids.first) && !s.user.roles.cache.has(ids.second));
+  await feature.reactionRemove(menuReaction(s), s.user.user, s.ctx);
+  await feature.reaction(menuReaction(s, '🌙'), s.user.user, s.ctx);
+  assert.ok(!s.user.roles.cache.has(ids.first) && s.user.roles.cache.has(ids.second));
+});
+test('replaced reaction menus and reactions already in flight cannot apply a new cap policy', async t => {
+  const s = setup(t); s.addMenu('colors', 'many', 'reactions', [{ role: ids.first, emoji: '🌟' }]);
+  const stale = menuReaction(s); const original = s.guild.members.fetch; let replaced = false;
+  s.guild.members.fetch = async value => {
+    const member = await original(value);
+    if (member.id === ids.user && !replaced) {
+      replaced = true;
+      await roles.configure(s.interaction('publish', { name: 'colors', 'max-selections': 1 }), s.ctx);
+    }
+    return member;
+  };
+  assert.equal(await feature.reaction(stale, s.user.user, s.ctx), true);
+  assert.equal(s.user.roles.cache.has(ids.first), false);
+  assert.equal(await feature.reaction(stale, s.user.user, s.ctx), false);
+  await feature.reaction(menuReaction(s), s.user.user, s.ctx);
+  assert.ok(s.user.roles.cache.has(ids.first));
+});
+test('cap publication rejects stale and in-flight controls and unauthorized cap edits', async t => {
+  const s = setup(t); s.addMenu(); const stale = menuButton(s);
+  const original = s.guild.members.fetch; let replaced = false;
+  s.guild.members.fetch = async value => {
+    const member = await original(value);
+    if (member.id === ids.user && !replaced) {
+      replaced = true;
+      await roles.configure(s.interaction('publish', { name: 'colors', 'max-selections': 1 }), s.ctx);
+    }
+    return member;
+  };
+  await feature.component(stale, s.ctx);
+  assert.match(stale.outputs.at(-1).content, /changed/);
+  assert.equal(s.user.roles.cache.has(ids.first), false);
+  const reactionStale = menuButton(s, ids.first, false, '200000000000000099');
+  await feature.component(reactionStale, s.ctx); assert.match(reactionStale.outputs.at(-1).content, /replaced/);
+  s.actor.permissions = bits([]);
+  await assert.rejects(roles.configure(s.interaction('publish', { name: 'colors', 'max-selections': 2 }), s.ctx), /Manage Server/);
+  assert.equal(s.db.prepare('SELECT max_selections FROM sm_menu_limits').get().max_selections, 1);
+});
+test('lowering a cap retains existing roles, while new modes preserve role safety and prerequisites', async t => {
+  const s = setup(t); s.addMenu('colors', 'many', 'buttons', [{ role: ids.first }, { role: ids.second }, { role: ids.required }]);
+  s.user.roles.cache.set(ids.first, s.roleMap.get(ids.first)); s.user.roles.cache.set(ids.second, s.roleMap.get(ids.second));
+  await roles.configure(s.interaction('publish', { name: 'colors', 'max-selections': 1 }), s.ctx);
+  assert.ok(s.user.roles.cache.has(ids.first) && s.user.roles.cache.has(ids.second));
+  const rejected = menuButton(s, ids.required); await feature.component(rejected, s.ctx); assert.match(rejected.outputs.at(-1).content, /at most/);
+  await feature.component(menuButton(s), s.ctx); assert.equal(s.user.roles.cache.has(ids.first), false);
+
+  const sticky = setup(t); sticky.addMenu('colors', 'sticky'); sticky.roleMap.get(ids.first).permissions = bits([P.ManageMessages]);
+  const unsafe = menuButton(sticky); await feature.component(unsafe, sticky.ctx);
+  assert.match(unsafe.outputs.at(-1).content, /Privileged/); assert.equal(sticky.user.roles.cache.has(ids.first), false);
+  const drop = setup(t); drop.addMenu('colors', 'remove-only', 'buttons', [{ role: ids.first }, { role: ids.second, required: [ids.first] }]);
+  drop.user.roles.cache.set(ids.first, drop.roleMap.get(ids.first)); drop.user.roles.cache.set(ids.second, drop.roleMap.get(ids.second));
+  const required = menuButton(drop); await feature.component(required, drop.ctx);
+  assert.match(required.outputs.at(-1).content, /prerequisite/); assert.ok(drop.user.roles.cache.has(ids.first));
+});
 test('delayed autoroles use durable jobs and respect due time', async t => {
   const s = setup(t);
   await roles.autorole(s.interaction('set', { role: ids.first, seconds: 60 }), s.ctx);

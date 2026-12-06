@@ -3,7 +3,12 @@
 const { ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
 const C = require('./common');
 
-function menu(ctx, guild, name) { return ctx.db.prepare('SELECT * FROM sm_menus WHERE guild=? AND name=?').get(guild, name); }
+function menu(ctx, guild, name) { return ctx.db.prepare(`SELECT m.*,COALESCE(l.max_selections,20) AS max_selections FROM sm_menus m
+  LEFT JOIN sm_menu_limits l ON l.guild=m.guild AND l.name=m.name WHERE m.guild=? AND m.name=?`).get(guild, name); }
+function maximum(value, mode) {
+  if (value !== null && value !== undefined && (mode !== 'many' || !Number.isInteger(value) || value < 1 || value > 20)) C.fail('Set a maximum from 1 to 20 only for pick-many menus.');
+  return value;
+}
 function options(ctx, guild, name) { return ctx.db.prepare('SELECT * FROM sm_options WHERE guild=? AND menu=? ORDER BY role').all(guild, name); }
 function constraints(ctx, guild, prospective) {
   for (const opt of ctx.db.prepare('SELECT * FROM sm_options WHERE guild=?').all(guild)) {
@@ -17,7 +22,7 @@ async function configure(interaction, ctx) {
   const guild = interaction.guild;
   const o = interaction.options;
   if (o.getSubcommand() === 'list') return ctx.db.prepare('SELECT * FROM sm_menus WHERE guild=? ORDER BY name').all(guild.id)
-    .map(row => `${row.name}: ${row.mode}, ${row.transport}, ${row.message ? 'published' : 'unpublished'}`).join('\n') || 'No role menus are configured.';
+    .map(row => `${row.name}: ${row.mode}${row.mode === 'many' ? ` (max ${menu(ctx, guild.id, row.name).max_selections})` : ''}, ${row.transport}, ${row.message ? 'published' : 'unpublished'}`).join('\n') || 'No role menus are configured.';
   const name = C.key(o.getString('name', true));
   return C.serial(ctx.db, `menu:${guild.id}:${name}`, async () => {
     const action = o.getSubcommand();
@@ -25,16 +30,25 @@ async function configure(interaction, ctx) {
     if (action === 'create') {
       if (current) C.fail('That menu already exists. Remove it before changing its channel or mode.');
       if (ctx.db.prepare('SELECT count(*) AS n FROM sm_menus WHERE guild=?').get(guild.id).n >= 20) C.fail('The server can have at most 20 role menus.');
+      const mode = o.getString('mode', true), transport = o.getString('transport', true);
+      if (!['single', 'many', 'sticky', 'remove-only'].includes(mode) || !['buttons', 'reactions'].includes(transport)) C.fail('Select a valid menu mode and control type.');
+      const limit = maximum(o.getInteger('max-selections'), mode);
       const channel = o.getChannel('channel', true);
       await C.targetChannel(guild, channel.id, { actor, publicOnly: true });
-      ctx.db.prepare('INSERT INTO sm_menus(guild,name,channel,title,mode,transport) VALUES(?,?,?,?,?,?)')
-        .run(guild.id, name, channel.id, o.getString('title') || name, o.getString('mode', true), o.getString('transport', true));
+      ctx.db.exec('BEGIN IMMEDIATE');
+      try {
+        ctx.db.prepare('INSERT INTO sm_menus(guild,name,channel,title,mode,transport) VALUES(?,?,?,?,?,?)')
+          .run(guild.id, name, channel.id, o.getString('title') || name, mode, transport);
+        if (mode === 'many' && limit != null) ctx.db.prepare('INSERT INTO sm_menu_limits VALUES(?,?,?)').run(guild.id, name, limit);
+        ctx.db.exec('COMMIT');
+      } catch (error) { ctx.db.exec('ROLLBACK'); throw error; }
       return 'Menu created. Add options, then publish it.';
     }
     if (!current) C.fail('That menu does not exist.');
     if (action === 'remove') {
       ctx.db.prepare('DELETE FROM sm_menus WHERE guild=? AND name=?').run(guild.id, name);
       ctx.db.prepare('DELETE FROM sm_options WHERE guild=? AND menu=?').run(guild.id, name);
+      ctx.db.prepare('DELETE FROM sm_menu_limits WHERE guild=? AND name=?').run(guild.id, name);
       // Message bindings are invalidated first, including if Discord rejects deletion.
       if (current.message) {
         try { const channel = await guild.channels.fetch(current.channel); await channel.messages.delete(current.message); } catch { /* Old controls remain inert. */ }
@@ -70,6 +84,7 @@ async function configure(interaction, ctx) {
       return 'Options saved. Publish the menu to enable its controls.';
     }
     if (action === 'publish') {
+      const limit = maximum(o.getInteger('max-selections'), current.mode) ?? current.max_selections;
       const opts = options(ctx, guild.id, name);
       if (!opts.length) C.fail('Add at least one option before publishing.');
       for (const opt of opts) await C.safeRole(guild, ctx, opt.role, actor);
@@ -78,16 +93,23 @@ async function configure(interaction, ctx) {
       const components = [];
       if (current.transport === 'buttons') {
         const buttons = opts.map(opt => new ButtonBuilder().setCustomId(`sm:role:${name}:${opt.role}`).setLabel(opt.label).setStyle(ButtonStyle.Secondary));
-        buttons.push(new ButtonBuilder().setCustomId(`sm:clear:${name}`).setLabel('Clear roles').setStyle(ButtonStyle.Secondary));
+        if (current.mode !== 'sticky') buttons.push(new ButtonBuilder().setCustomId(`sm:clear:${name}`).setLabel('Clear roles').setStyle(ButtonStyle.Secondary));
         for (let i = 0; i < buttons.length; i += 5) components.push(new ActionRowBuilder().addComponents(buttons.slice(i, i + 5)));
       }
       const lines = opts.map(opt => `${opt.emoji ? (/^\d+$/.test(opt.emoji) ? `<:role:${opt.emoji}>` : opt.emoji) + ' ' : ''}${opt.label} — <@&${opt.role}>`);
+      const guidance = { single: 'Choose one role.', many: limit < 20 ? `Choose up to ${limit} roles.` : 'Choose any roles.',
+        sticky: 'Add roles. Roles cannot be removed here.', 'remove-only': 'Remove roles you no longer want.' }[current.mode];
       const sent = await channel.send({ embeds: [{ title: current.title,
-        description: `${current.mode === 'single' ? 'Choose one role.' : 'Choose any roles.'}\n${lines.join('\n')}` }], components, allowedMentions: { parse: [] } });
+        description: `${guidance}\n${lines.join('\n')}` }], components, allowedMentions: { parse: [] } });
       try {
         if (current.transport === 'reactions') for (const opt of opts) await sent.react(opt.emoji);
       } catch (error) { try { await sent.delete(); } catch {} throw error; }
-      ctx.db.prepare('UPDATE sm_menus SET message=? WHERE guild=? AND name=?').run(sent.id, guild.id, name);
+      ctx.db.exec('BEGIN IMMEDIATE');
+      try {
+        if (current.mode === 'many') ctx.db.prepare('INSERT INTO sm_menu_limits VALUES(?,?,?) ON CONFLICT(guild,name) DO UPDATE SET max_selections=excluded.max_selections').run(guild.id, name, limit);
+        ctx.db.prepare('UPDATE sm_menus SET message=? WHERE guild=? AND name=?').run(sent.id, guild.id, name);
+        ctx.db.exec('COMMIT');
+      } catch (error) { ctx.db.exec('ROLLBACK'); throw error; }
       if (current.message && current.message !== sent.id) { try { await channel.messages.delete(current.message); } catch {} }
       return 'Menu published.';
     }
@@ -107,13 +129,23 @@ async function change(guild, ctx, name, userId, roleId, action, binding) {
     const selected = opts.find(opt => opt.role === roleId);
     if (action !== 'clear' && !selected) C.fail('That role is not in this menu.');
     const held = new Set(member.roles.cache.keys());
-    const adding = action === 'add' || (action === 'toggle' && !held.has(roleId));
-    const removing = action === 'clear' ? opts.filter(opt => held.has(opt.role)).map(opt => opt.role)
+    if (!['add', 'remove', 'toggle', 'clear', 'react-add', 'react-remove'].includes(action)) C.fail('Invalid role request.');
+    let intent = action === 'react-add' ? 'add' : action === 'react-remove' ? 'remove' : action;
+    if (current.mode === 'sticky') {
+      if (action === 'remove' || action === 'clear') C.fail('This menu only grants roles. Ask staff to remove a role.');
+      intent = action === 'react-remove' ? 'retain' : 'add';
+    } else if (current.mode === 'remove-only') {
+      if (action === 'add') C.fail('This menu only removes roles.');
+      intent = action === 'react-remove' ? 'retain' : action === 'clear' ? 'clear' : 'remove';
+    }
+    const adding = intent === 'add' || (intent === 'toggle' && !held.has(roleId));
+    const removing = intent === 'clear' ? opts.filter(opt => held.has(opt.role)).map(opt => opt.role)
       : adding && current.mode === 'single' ? opts.filter(opt => opt.role !== roleId && held.has(opt.role)).map(opt => opt.role)
-        : !adding && held.has(roleId) ? [roleId] : [];
+        : intent !== 'retain' && !adding && held.has(roleId) ? [roleId] : [];
     const prospective = new Set(held);
     for (const id of removing) prospective.delete(id);
     if (adding) prospective.add(roleId);
+    if (current.mode === 'many' && adding && !held.has(roleId) && opts.filter(opt => prospective.has(opt.role)).length > current.max_selections) C.fail(`Choose at most ${current.max_selections} roles from this menu.`);
     constraints(ctx, guild.id, prospective);
     for (const id of new Set([...removing, ...(adding ? [roleId] : [])])) await C.safeRole(guild, ctx, id);
     const latest = menu(ctx, guild.id, name);
@@ -150,7 +182,7 @@ async function reaction(reaction, user, ctx, remove = false) {
   const opt = options(ctx, guild.id, current.name).find(item => item.emoji === C.emojiKey(reaction.emoji));
   if (!opt) return false;
   try {
-    await change(guild, ctx, current.name, user.id, opt.role, remove ? 'remove' : 'add', { message: reaction.message.id, channel: reaction.message.channelId, transport: 'reactions' });
+    await change(guild, ctx, current.name, user.id, opt.role, remove ? 'react-remove' : 'react-add', { message: reaction.message.id, channel: reaction.message.channelId, transport: 'reactions' });
   } catch (error) { if (!error.expose) throw error; }
   return true;
 }

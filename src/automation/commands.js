@@ -5,6 +5,7 @@ const { SlashCommandBuilder, ChannelType, MessageFlags,
   AutoModerationRuleTriggerType: Trigger, AutoModerationRuleEventType: Event,
   AutoModerationActionType: Action } = require('discord.js');
 const { store } = require('./store');
+const calendar = require('./calendar');
 const { privateFeed } = require('../escalation');
 const { P, fail, home, admin, bot, target, name, template, csv, ids, respond } = require('./safety');
 
@@ -33,7 +34,7 @@ function command(key, description, permission, build, execute) {
 }
 
 function listText(rows) {
-  return rows.length ? rows.map(r => `${r.name}${r.data.channel ? ` · <#${r.data.channel}>` : ''}${r.interval_ms ? ` · ${r.interval_ms / 60000}m` : ''}${r.last_error ? ` · ${r.last_error}` : ''}`).join('\n').slice(0, 1900) : 'No rules configured.';
+  return rows.length ? rows.map(r => `${r.name}${r.data.channel ? ` · <#${r.data.channel}>` : ''}${r.data.calendar ? ` · ${calendar.label(r.data.calendar)} · next <t:${Math.ceil(r.next_ms / 1000)}:R>` : r.interval_ms ? ` · ${r.interval_ms / 60000}m` : ''}${r.last_error ? ` · ${r.last_error}` : ''}`).join('\n').slice(0, 1900) : 'No rules configured.';
 }
 function manage(kind, key, description, build, save) {
   command(key, description, P.ManageGuild, d => {
@@ -165,14 +166,33 @@ manage('autopurge', 'autopurge', 'Schedule bounded message cleanup', d => {
   await admin(i, context);
   db.put(i.guildId, 'autopurge', key, i.user.id, data, n(i, 'interval-minutes') * 60000);
 });
-manage('timedpost', 'timedpost', 'Schedule repeating channel messages', d => {
-  named(d); dest(d); integer(d, 'interval-minutes', 'Minutes between posts', 5, 10080); str(d, 'text', 'Message template');
-}, async (i, context, key, db) => {
+command('timedpost', 'Schedule repeating channel messages', P.ManageGuild, d => {
+  sub(d, 'set', 'Create or replace an interval post', x => {
+    named(x); dest(x); integer(x, 'interval-minutes', 'Minutes between posts', 5, 10080); str(x, 'text', 'Message template');
+  });
+  sub(d, 'calendar', 'Create or replace a calendar post', x => {
+    named(x); dest(x); str(x, 'time', 'Daily time in 24-hour HH:MM format', true, 5);
+    str(x, 'timezone', 'IANA timezone, for example America/Los_Angeles', true, 100); str(x, 'text', 'Message template');
+    str(x, 'weekdays', 'Optional comma-separated days: mon,tue,wed,thu,fri,sat,sun', false, 40);
+  });
+  sub(d, 'remove', 'Remove a repeating post', named);
+  sub(d, 'list', 'List repeating posts and last failures');
+}, async (i, context) => {
+  const db = store(context.db), action = i.options.getSubcommand();
+  if (action === 'list') return respond(i, listText(db.list(i.guildId, 'timedpost')));
+  const key = name(s(i, 'name'));
+  if (action === 'remove') {
+    await admin(i, context);
+    return respond(i, db.remove(i.guildId, 'timedpost', key) ? 'Rule removed.' : 'Rule not found.');
+  }
   const actor = await admin(i, context);
   const channel = await target(i.guild, ch(i).id, actor, [P.SendMessages]);
   const data = { channel: channel.id, template: template(s(i, 'text')) };
+  if (action === 'calendar') data.calendar = calendar.normalize({ time: s(i, 'time'), timezone: s(i, 'timezone'), weekdays: calendar.weekdays(s(i, 'weekdays')) });
+  else if (action !== 'set') fail('Unknown timed-post action.');
   await admin(i, context);
-  db.put(i.guildId, 'timedpost', key, i.user.id, data, n(i, 'interval-minutes') * 60000);
+  db.put(i.guildId, 'timedpost', key, i.user.id, data, action === 'set' ? n(i, 'interval-minutes') * 60000 : 0);
+  await respond(i, 'Rule saved.');
 });
 
 command('announcement', 'Configure join and leave messages', P.ManageGuild, d => {

@@ -122,8 +122,8 @@ async function tick(client, context, now = Date.now()) {
     const guildId = context.config?.server?.id;
     if (!guildId) return;
     for (const row of db.due(now, guildId)) {
-      if (!db.claim(row, now)) continue;
       try {
+        if (!db.claim(row, now)) continue;
         const guild = client.guilds.cache.get(row.guild_id) ?? await client.guilds.fetch(row.guild_id);
         if (!home(guild, context)) continue;
         const actor = await operator(guild, row.actor_id);

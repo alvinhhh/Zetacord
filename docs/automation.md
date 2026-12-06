@@ -12,13 +12,14 @@ Automation uses Discord.js 14 and the application's SQLite database. Configure i
 | `/autodelete set` | Immediately delete matching new messages in one channel. Filters: links, Discord invites, attachments, no attachments, contains text, or missing text. Staff with Manage Messages, exempt roles, bots, webhooks, system messages and pinned messages are skipped. |
 | `/autopurge set` | Periodically inspect the latest 100 messages in one channel. Delete eligible messages matching the filter, optionally including all messages or only bot messages. |
 | `/timedpost set` | Post a repeating message in one channel. The first post occurs after the configured interval. |
+| `/timedpost calendar` | Post at a daily local HH:MM time in an IANA timezone, optionally on selected weekdays. |
 | `/announcement set` | Configure a join or leave message and destination channel. |
 | `/joinpolicy set` | Alert on, or kick, new members whose Discord accounts are younger than the configured age. This checks account creation time, not a person's age or server membership duration. |
 | `/customcommand set` | Save a text response invoked by `!name [arguments]`. It cannot dispatch another command. Use the configured bot prefix in place of `!`. An empty prefix disables text commands. Built-in names and legacy aliases are reserved. |
 | `/autoresponder set` | Save a case-insensitive literal trigger, matched exactly, by substring, or by prefix. |
 | `/tag set`, `use`, `remove`, `list` | Manage saved responses and invoke them with `/tag use name args`. Ordinary members can use available tags; changes require Manage Server. |
 
-Named rule families have `set`, `remove` and `list` subcommands. `set` replaces the entire named rule, including optional settings. For announcements use `set`, `remove`, `list`; for the age policy use `set`, `remove`, `show`. Local rule names use 1–32 lowercase letters, digits, underscores or hyphens. Each local feature permits up to 100 rules per server.
+Named rule families have `set`, `remove` and `list` subcommands. `set` replaces the entire named rule, including optional settings. Timed posts also support `calendar`, replacing the same named interval or calendar rule. For announcements use `set`, `remove`, `list`; for the age policy use `set`, `remove`, `show`. Local rule names use 1–32 lowercase letters, digits, underscores or hyphens. Each local feature permits up to 100 rules per server.
 
 For example:
 
@@ -29,6 +30,7 @@ For example:
 /autodelete set name:uploads channel:#screenshots filter:no-attachments
 /autopurge set name:bot-cleanup channel:#bot-commands interval-minutes:60 minimum-age-minutes:120 filter:bots
 /timedpost set name:rules channel:#general interval-minutes:1440 text:Read the rules in #rules.
+/timedpost calendar name:office-hours channel:#general time:09:00 timezone:America/Los_Angeles weekdays:mon,tue,wed,thu,fri text:Office hours are open.
 /announcement set event:join channel:#welcome text:Welcome {user.name} to {server}.
 /joinpolicy set minimum-age-hours:24 action:alert channel:#moderation-log
 /customcommand set name:faq text:Read https://example.com/faq
@@ -68,7 +70,21 @@ Custom commands, autoresponders and tags share a persistent per-rule cooldown of
 
 Repeating intervals range from five minutes to seven days. The runtime should call `tick` approximately every 30 seconds. Each call processes at most 20 due jobs for the configured server, in due-time order. Configuration, due times, cooldowns and last failures survive process restart in SQLite. Native AutoMod rules and slowmode persist in Discord.
 
-The scheduler records the next due time before calling Discord. After downtime each overdue job runs at most once, then starts a fresh interval. There is no catch-up replay. Failed sends or purges record a sanitized error visible in `list` and wait for the next interval. A process crash after claiming a run can skip that occurrence; there is no exactly-once delivery guarantee across the SQLite/Discord boundary. Concurrent tick calls in one process and SQLite due-time claims prevent duplicate claims. Run one gateway process per database to avoid duplicate processing of member/message events.
+The scheduler records the next due time before calling Discord. After downtime each overdue job runs at most once, then an interval job starts a fresh interval or a calendar job advances directly to its next future local occurrence. There is no replay of each missed occurrence. Failed sends or purges record a sanitized error visible in `list` and wait for the next scheduled occurrence. A process crash after claiming a run can skip that occurrence; there is no exactly-once delivery guarantee across the SQLite/Discord boundary. Concurrent tick calls in one process and SQLite due-time claims prevent duplicate claims. Run one gateway process per database to avoid duplicate processing of member/message events.
+
+### Calendar posts
+
+`/timedpost calendar name channel time timezone text [weekdays]` shares the timed-post store, limit, templates, authorization and pre-send claim path. `time` is a strict 24-hour `HH:MM`, such as `09:00` or `23:45`. `timezone` must be an IANA timezone accepted by the Node runtime, such as `America/Los_Angeles`, `Asia/Kathmandu`, or `UTC`. Numeric UTC-offset strings are refused. The host computer's timezone is not used. Timezone rules follow the runtime's bundled ICU/IANA data; keep Node current when governments change clock rules.
+
+Omit `weekdays` for daily delivery, or provide comma-separated `mon,tue,wed,thu,fri,sat,sun` names. Names are case-insensitive and duplicate names are removed. Weekdays refer to the selected timezone's local date, including across UTC date boundaries. No cron expressions or arbitrary date programs are accepted.
+
+Saving schedules the first occurrence strictly after the save time; it does not immediately post or replay an earlier time that day. `/timedpost list` shows the local time, timezone, weekdays, next due time and last failure. `/timedpost remove name` deletes either schedule type. Saving `set` over `calendar`, or `calendar` over `set`, replaces the complete schedule and creates a new revision, invalidating an old in-flight delivery.
+
+Calendar times stay on the same local clock time across daylight-saving changes. A nonexistent local time during a forward transition is skipped for that date; it is not shifted to a later hour. An ambiguous local time during a backward transition uses only its first occurrence. Once that occurrence is claimed, the repeated local time is never eligible as a second delivery. This also applies when a restart happens between both occurrences. Half-hour clock changes and skipped local dates use the same policy.
+
+For example, a `02:30 America/Los_Angeles` daily post skips the spring-forward date and resumes at 02:30 on the next local day. A `01:30 America/Los_Angeles` post on the fall-back date is eligible at the first 01:30 only. If only Sundays are selected and a Sunday occurrence is skipped, the next eligible post is the following Sunday.
+
+After downtime, a calendar rule may deliver one late overdue post, then jumps directly to its next future eligible date/time. It does not send a separate post for every missed day. Pre-send SQLite claims survive restart and advance past the current occurrence even when Discord delivery fails. A crash after claiming but before delivery can lose that occurrence; SQLite and Discord do not provide an atomic exactly-once send. The normal tick cadence (approximately 30 seconds) and API delays determine delivery precision.
 
 Autopurge inspects one page of up to 100 recent messages per run, applies the selected minimum age (1–20,159 minutes), and skips pinned messages and messages at least 14 days old, with a ten-second safety margin. It never walks the entire channel history or individually deletes old messages. A busy channel can therefore bury eligible messages beyond the inspected page. Autopurge may delete staff and bot posts when they match the selected filter; unlike live autodelete, it has no role exemptions. Deletion is permanent. Autodelete handles only new message events; edits and historical messages are outside its scope. Native AutoMod also handles edits according to Discord behavior.
 
@@ -79,10 +95,10 @@ Autopurge inspects one page of up to 100 recent messages per run, applies the se
 Focused verification:
 
 ```sh
-node --test test/automation.test.js
+node --test test/automation.test.js test/calendar.test.js
 ```
 
-Tests cover slash schemas, authorization, native AutoMod request construction, response restrictions, template safety, deletion boundaries, reopening persisted state, scheduler overlap, job replacement and age-policy hierarchy. Discord HTTP methods are mocked; passing tests do not establish live server permissions, privileged intent availability, API acceptance or delivery. Message Content and Guild Members intents must be enabled where required by Discord. The bot must be running for local automation.
+Tests cover slash schemas, authorization, native AutoMod request construction, response restrictions, template safety, deletion boundaries, reopening persisted state, scheduler overlap, job replacement, age-policy hierarchy, calendar validation, local weekdays, DST gaps/folds, fractional offsets, skipped dates, mixed schedules and calendar restart claims. Discord HTTP methods are mocked; passing tests do not establish live server permissions, privileged intent availability, API acceptance or delivery. Message Content and Guild Members intents must be enabled where required by Discord. The bot must be running for local automation.
 
 Native AutoMod actions block messages and support custom member feedback and an optional private staff alert destination. Use `/escalation` for repeated violations. You can edit enabled state and exemptions. To change the keyword or preset list, replace the rule. Discord applies its native rule quotas.
 
