@@ -1,4 +1,5 @@
 const { EmbedBuilder, MessageFlags, SlashCommandBuilder } = require('discord.js');
+const { help } = require('./help');
 const { version } = require('../package.json');
 
 const descriptions = {
@@ -30,18 +31,6 @@ const date = timestamp => timestamp ? `<t:${Math.floor(timestamp / 1000)}:D>` : 
 function info(name, guild, member, { config, client, commands }) {
   const embed = new EmbedBuilder().setColor(config.client.color);
   switch (name) {
-    case 'help': {
-      const groups = new Map();
-      for (const [key, command] of commands) {
-        if (!groups.has(command.section)) groups.set(command.section, []);
-        groups.get(command.section).push(`\`/${key}\``);
-      }
-      embed.setTitle('Zetacord commands');
-      for (const [key, group] of groups) {
-        embed.addFields({ name: key, value: group.sort().join('  ') });
-      }
-      break;
-    }
     case 'avatar': {
       const url = member.displayAvatarURL({ size: 1024 });
       embed.setTitle(`${member.displayName}’s avatar`).setImage(url).setURL(url);
@@ -86,12 +75,16 @@ function info(name, guild, member, { config, client, commands }) {
 
 const commands = Object.entries(descriptions).map(([name, description]) => {
   const data = new SlashCommandBuilder().setName(name).setDescription(description);
+  if (name === 'help') data.addStringOption(o => o.setName('command').setDescription('Command, subcommand or all').setMaxLength(100));
   if (name === 'userinfo' || name === 'avatar') {
     data.addUserOption(option => option.setName('member').setDescription('Server member'));
   }
   return {
     data,
     async execute(i, context) {
+      if (name === 'help') {
+        return i.reply({ ...help(i.guild, context, i.options.getString('command') || '', aliases), flags: MessageFlags.Ephemeral });
+      }
       const selected = i.options.getUser('member');
       const member = selected ? i.options.getMember('member') : i.member;
       const reply = member ? info(name, i.guild, member, context) : { content: 'Choose a member of this server.' };
@@ -105,7 +98,7 @@ async function handleMessage(message, context) {
   if (!message.content || message.author.bot || !message.member) return;
   const content = message.content.trim();
   if (content === `<@${client.user.id}>` || content === `<@!${client.user.id}>`) {
-    await message.channel.send('Use /help to see Zetacord’s commands.');
+    await message.channel.send(config.client.prefix ? `My prefix is \`${config.client.prefix}\`. Use \`${config.client.prefix}help\` for commands.` : 'Use /help for commands.');
     return;
   }
   const prefix = config.client.prefix;
@@ -116,6 +109,7 @@ async function handleMessage(message, context) {
   if (key === 'cl') {
     name = config.category.tickets && message.channel.parentId === config.category.tickets ? 'ticket close' : 'changelog';
   }
+  if (name === 'help') return message.channel.send(help(message.guild, context, args.join(' '), aliases));
   if (!Object.hasOwn(descriptions, name)) {
     if (context.commands.has(name.split(' ')[0])) await message.channel.send(`Use /${name} in the command picker.`);
     return;
@@ -133,4 +127,9 @@ async function handleMessage(message, context) {
   }
   await message.channel.send(info(name, message.guild, target, context));
 }
-module.exports = { commands, handleMessage };
+async function component(i,c) {
+  if (i.customId !== 'help:section' || !i.isStringSelectMenu()) return false;
+  await i.reply({...help(i.guild,c,i.values[0],aliases),flags:MessageFlags.Ephemeral});
+  return true;
+}
+module.exports = { commands, handleMessage, aliases, component };

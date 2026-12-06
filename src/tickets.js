@@ -18,11 +18,19 @@ async function locked(key, execute) {
   try { return await execute(); } finally { locks.delete(key); }
 }
 
+function trackedTicket(c, guildId, channelId) {
+  if (!c.db?.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ticket_panel_channels'").get()) return null;
+  return c.db.prepare('SELECT * FROM ticket_panel_channels WHERE guild_id=? AND channel_id=?').get(guildId, channelId);
+}
+
 function ticketChannel(i, c) {
   const guild = inGuild(i, c);
   const target = i.channel;
-  if (!c.config.category?.tickets || target?.guildId !== guild.id || target.type !== ChannelType.GuildText ||
-      target.parentId !== c.config.category.tickets || !/^\d{17,20}$/.test(target.topic || '')) {
+  const tracked = target && trackedTicket(c, guild.id, target.id);
+  const routed = tracked && tracked.owner_id === target.topic;
+  const legacy = c.config.category?.tickets && target?.parentId === c.config.category.tickets;
+  if (target?.guildId !== guild.id || target.type !== ChannelType.GuildText ||
+      (!legacy && !routed) || !/^\d{17,20}$/.test(target.topic || '')) {
     fail('Use this command in a ticket channel in the configured tickets category.');
   }
   if (!target.permissionsFor(i.member)?.has([P.ViewChannel, P.SendMessages])) fail('You cannot manage this ticket channel.');
@@ -36,26 +44,35 @@ async function botCanManage(target) {
   }
 }
 
-async function createTicket(guild, user, c, kind) {
-  if (!types[kind]) fail('Select a valid ticket type.');
+async function createTicket(guild, user, c, kind, routing) {
+  if (!routing && !types[kind]) fail('Select a valid ticket type.');
   return locked(`open:${guild.id}:${user.id}`, async () => {
     const owner = await member(guild, user.id);
-    const categoryId = c.config.category?.tickets;
+    const categoryId = routing?.categoryId || c.config.category?.tickets;
     if (!categoryId) fail('The tickets category is not configured.');
     // Fetch the server channels so existing tickets are found after restarts and cache misses.
     const all = await guild.channels.fetch();
     const category = all.get(categoryId);
     if (!category || category.guildId !== guild.id || category.type !== ChannelType.GuildCategory) fail('The configured tickets category was not found.');
-    const existing = all.find(target => target?.parentId === categoryId && target.topic === user.id);
-    if (existing) return `You already have an open ticket: <#${existing.id}>.`;
-    const supportId = c.config.role?.support;
+    if (routing) {
+      const tracked = c.db.prepare('SELECT channel_id FROM ticket_panel_channels WHERE guild_id=? AND owner_id=?').all(guild.id, user.id);
+      const trackedIds = new Set(tracked.map(row => row.channel_id));
+      const existing = [...all.values()].filter(target => target?.type === ChannelType.GuildText && target.topic === user.id &&
+        (trackedIds.has(target.id) || (c.config.category?.tickets && target.parentId === c.config.category.tickets)));
+      if (existing.length >= routing.limit) fail(`You have reached the ${routing.limit} open ticket limit. Close an existing ticket before opening another.`);
+    } else {
+      const existing = all.find(target => target?.parentId === categoryId && target.topic === user.id);
+      if (existing) return `You already have an open ticket: <#${existing.id}>.`;
+    }
+    const supportId = routing?.supportId || c.config.role?.support;
     const support = supportId && await guild.roles.fetch(supportId);
     if (!support || support.id === guild.id) fail('Configure a support role other than @everyone.');
     const bot = await botMember(guild);
     if (support.id === bot.id || !category.permissionsFor(bot)?.has([P.ManageChannels, P.ManageRoles])) {
       fail('The bot needs Manage Channels and Manage Roles in the tickets category.');
     }
-    const type = types[kind];
+    if (routing) routing.validate();
+    const type = routing ? { prefix: routing.id, label: routing.label } : types[kind];
     const suffix = (owner.displayName || user.username || user.id).toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '').slice(0, 65) || user.id;
     const target = await guild.channels.create({
       name: `${type.prefix}-${suffix}`, type: ChannelType.GuildText, parent: categoryId, topic: user.id,
@@ -67,10 +84,22 @@ async function createTicket(guild, user, c, kind) {
         { id: bot.id, allow: [P.ViewChannel, P.SendMessages, P.ReadMessageHistory, P.EmbedLinks, P.AttachFiles, P.ManageChannels, P.ManageRoles] },
       ],
     });
+    if (routing) {
+      try {
+        c.db.prepare('INSERT INTO ticket_panel_channels(guild_id,channel_id,panel_id,owner_id,support_role_id) VALUES (?,?,?,?,?)')
+          .run(guild.id, target.id, routing.id, user.id, support.id);
+      } catch (error) {
+        // No answers are posted if persistence fails; remove the empty channel when possible.
+        await target.delete('Ticket routing could not be saved.').catch(() => {});
+        throw error;
+      }
+    }
     // If the initial post fails, retain the private ticket; the next open points to it.
+    const introduction = embed(c).setTitle(type.label).setTimestamp();
+    if (routing?.answers.length) introduction.addFields(routing.answers.map(answer => ({ name: answer.label, value: answer.value })));
+    if (!routing) introduction.setDescription('Describe the issue below.').addFields({ name: 'Format', value: type.format });
     await target.send({ content: `<@${owner.id}> <@&${support.id}>`, allowedMentions: { users: [owner.id], roles: [support.id] },
-      embeds: [embed(c).setTitle(type.label).setDescription('Describe the issue below.')
-        .addFields({ name: 'Format', value: type.format }).setTimestamp()],
+      embeds: [introduction],
       components: [new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`zeta:ticket:close:${target.id}`)
         .setLabel('Close ticket').setStyle(ButtonStyle.Danger))] });
     return `Ticket created: <#${target.id}>.`;
@@ -130,6 +159,7 @@ async function closeTicket(i, c, reason) {
       throw error;
     }
     await receipt.edit({ embeds: [record.setTitle('Ticket Closed')], allowedMentions: noMentions });
+    if (trackedTicket(c, i.guild.id, target.id)) c.db.prepare('DELETE FROM ticket_panel_channels WHERE guild_id=? AND channel_id=?').run(i.guild.id, target.id);
     await reply(i, 'Ticket closed. Transcript saved.');
   });
 }
@@ -176,7 +206,8 @@ const commands = [{ data, execute: async (i, c) => {
       await target.setName(name, `Ticket renamed by ${i.user.tag}`);
       description = `Ticket renamed to ${name}.`;
     } else if (action === 'stafflock') {
-      const support = c.config.role?.support && await guild.roles.fetch(c.config.role.support);
+      const supportId = trackedTicket(c, guild.id, target.id)?.support_role_id || c.config.role?.support;
+      const support = supportId && await guild.roles.fetch(supportId);
       if (!support || support.id === guild.id) fail('Configure a support role other than @everyone.');
       await target.permissionOverwrites.edit(support.id, { ViewChannel: false, SendMessages: false }, { reason: reason.slice(0, 512) });
       description = 'Support role access removed from this ticket.';
@@ -238,4 +269,4 @@ async function reaction(reaction, user, c) {
   return true;
 }
 
-module.exports = { commands, component, reaction };
+module.exports = { commands, component, reaction, createTicket };

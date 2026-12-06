@@ -1,0 +1,210 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { DatabaseSync } = require('node:sqlite');
+const { Collection, PermissionsBitField, PermissionFlagsBits: P, ChannelType } = require('discord.js');
+const panels = require('../src/ticket-panels');
+const tickets = require('../src/tickets');
+
+const ids = { guild: '200000000000000001', actor: '200000000000000002', bot: '200000000000000004',
+  source: '200000000000000005', logs: '200000000000000006', support: '200000000000000007', category: '200000000000000008',
+  legacyCategory: '200000000000000011', legacySupport: '200000000000000012', other: '200000000000000013' };
+function fixture(t) {
+  const db = new DatabaseSync(':memory:'); panels.init(db); panels.init(db); t.after(() => db.close());
+  const events = []; let serial = 300000000000000000n;
+  const all = new PermissionsBitField(P.Administrator);
+  const actor = { id: ids.actor, displayName: 'Test Member', user: { id: ids.actor, username: 'member', tag: 'member' }, permissions: all };
+  const bot = { id: ids.bot, user: { id: ids.bot, bot: true }, permissions: all };
+  const other = { id: ids.other, user: { id: ids.other }, permissions: all };
+  const members = new Collection([[actor.id, actor], [bot.id, bot], [other.id, other]]);
+  const roles = new Collection([[ids.support, { id: ids.support }], [ids.legacySupport, { id: ids.legacySupport }]]);
+  const guild = { id: ids.guild, roles: { async fetch(id) { return id ? roles.get(id) : roles; } },
+    members: { me: bot, async fetch(value) { events.push(['member-fetch', value]); return members.get(typeof value === 'string' ? value : value.user); } } };
+  const channels = new Collection();
+  function makeChannel(id, type = ChannelType.GuildText) {
+    const messages = new Collection();
+    const target = { id, type, guild, guildId: guild.id, name: 'ticket-member', permissionsFor: () => all,
+      permissionOverwrites: { async edit(...args) { events.push(['overwrite', ...args]); } },
+      async send(payload) {
+        events.push(['send', id, payload]); const messageId = String(++serial);
+        const post = { id: messageId, author: bot.user, createdTimestamp: Date.now(), content: payload.content || '', embeds: payload.embeds || [], attachments: new Collection(),
+          async edit(value) { events.push(['post-edit', messageId, value]); } };
+        messages.set(messageId, post); return post;
+      },
+      messages: { async fetch(value) {
+        if (typeof value === 'string') { if (!messages.has(value)) throw new Error('Missing message'); return messages.get(value); }
+        return new Collection([...messages].filter(([messageId]) => !value.before || BigInt(messageId) < BigInt(value.before)).reverse().slice(0, value.limit));
+      } },
+      async delete() { events.push(['delete', id]); channels.delete(id); },
+      async setName(name) { events.push(['rename', id, name]); target.name = name; },
+    };
+    channels.set(id, target); return target;
+  }
+  const category = makeChannel(ids.category, ChannelType.GuildCategory);
+  makeChannel(ids.legacyCategory, ChannelType.GuildCategory);
+  const source = makeChannel(ids.source); makeChannel(ids.logs);
+  guild.channels = { async fetch(id) { return id ? channels.get(id) : channels; }, async create(payload) {
+    events.push(['create', payload]); const target = makeChannel(String(++serial)); Object.assign(target, { topic: payload.topic, parentId: payload.parent }); return target;
+  } };
+  const values = { subcommand: 'setup', id: 'support', title: 'Account support', category, support: roles.get(ids.support), channel: source, limit: 1 };
+  function interaction(user = actor) {
+    return { guild, guildId: guild.id, channelId: source.id, channel: source, user: user.user, member: user,
+      options: { getSubcommand: () => values.subcommand, getString: key => values[key] ?? null, getInteger: key => values[key] ?? null,
+        getChannel: key => values[key] ?? null, getRole: key => values[key] ?? null, getUser: key => values[key] ?? null },
+      async deferReply(payload) { this.deferred = true; events.push(['defer', payload]); },
+      async reply(payload) { this.replied = true; events.push(['reply', payload]); }, async editReply(payload) { events.push(['reply', payload]); },
+      async showModal(modal) { events.push(['modal', modal.toJSON()]); },
+    };
+  }
+  const c = { db, client: { user: bot.user }, config: { client: { color: '#123456' }, server: { id: guild.id },
+    category: { tickets: ids.legacyCategory }, role: { support: ids.legacySupport }, channel: { tickets: source.id, ticketlogs: ids.logs } } };
+  async function command(action) { values.subcommand = action; return panels.commands[0].execute(interaction(), c); }
+  async function setup(questions = []) { questions.forEach((value, index) => { values[`question_${index + 1}`] = value; }); await command('setup'); }
+  async function publish() {
+    await command('publish');
+    const row = db.prepare('SELECT * FROM ticket_panel_posts ORDER BY message_id DESC LIMIT 1').get();
+    const i = interaction(); i.message = { id: row.message_id, author: bot.user };
+    i.customId = `zeta:ticket-panel:open:${row.panel_id}:${row.revision}`; return i;
+  }
+  function submitted(modal, value = 'Private account details') {
+    const i = interaction(); i.customId = modal.custom_id;
+    i.fields = { getTextInputValue: () => value }; return i;
+  }
+  return { db, c, events, guild, channels, category, source, actor, bot, other, members, roles, values, interaction, command, setup, publish, submitted };
+}
+
+test('ticketpanel schema provides setup, publish, list, remove and five custom questions', () => {
+  const schema = panels.commands[0].data.toJSON();
+  assert.equal(schema.name, 'ticketpanel');
+  assert.deepEqual(schema.options.map(row => row.name), ['setup', 'publish', 'list', 'remove']);
+  assert.equal(schema.options[0].options.filter(row => row.name.startsWith('question_')).length, 5);
+});
+
+test('multiple panels persist independently and listing stays within Discord embed limits', async t => {
+  const f = fixture(t); await f.setup(['Account name', 'Request']);
+  f.values.id = 'purchase'; f.values.title = 'Purchase support'; await f.command('setup');
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM ticket_panels').get().n, 2);
+  await f.command('list');
+  const payload = f.events.at(-1)[1]; const data = payload.embeds[0].toJSON();
+  assert.deepEqual(data.fields.map(field => field.name), ['purchase', 'support']);
+  assert.deepEqual(payload.allowedMentions, { parse: [] });
+  assert.ok(JSON.stringify(data).length < 6000);
+});
+
+test('setup and publication reauthorize actual current members and channel permissions', async t => {
+  const f = fixture(t); f.actor.permissions = new PermissionsBitField();
+  await assert.rejects(f.setup(), /permission/);
+  f.actor.permissions = new PermissionsBitField(P.Administrator); await f.setup();
+  f.source.permissionsFor = who => who.id === f.bot.id ? new PermissionsBitField(P.Administrator) : new PermissionsBitField(P.ViewChannel | P.SendMessages);
+  await assert.rejects(f.command('publish'), /required permission/);
+  f.source.permissionsFor = () => new PermissionsBitField(P.Administrator);
+  f.category.permissionsFor = who => who.id === f.bot.id ? new PermissionsBitField(P.ViewChannel) : new PermissionsBitField(P.Administrator);
+  await assert.rejects(f.command('publish'), /bot needs/);
+  f.category.permissionsFor = () => new PermissionsBitField(P.Administrator);
+  f.roles.delete(ids.support); await assert.rejects(f.command('publish'), /support role/);
+  assert.ok(f.events.some(event => event[0] === 'member-fetch' && event[1].force === true));
+});
+
+test('published buttons are bound to the exact bot message, channel, guild and current revision', async t => {
+  const f = fixture(t); await f.setup(); const button = await f.publish();
+  button.message.author = f.other.user; await assert.rejects(panels.component(button, f.c), /published ticket panel/);
+  button.message.author = f.bot.user; button.message.id = 'not-the-published-message';
+  await assert.rejects(panels.component(button, f.c), /published ticket panel/);
+  const current = await f.publish(); f.c.config.server.id = ids.other;
+  await assert.rejects(panels.component(current, f.c), /configured server/);
+  f.c.config.server.id = ids.guild; await f.command('setup');
+  await assert.rejects(panels.component(current, f.c), /unavailable/);
+  assert.equal(f.events.filter(event => event[0] === 'create').length, 0);
+});
+
+test('five-question modal submission creates a routed private ticket without storing or publicly echoing answers', async t => {
+  const f = fixture(t); await f.setup(['Account', 'Order', 'Issue', 'Evidence', 'Request']);
+  const button = await f.publish(); await panels.component(button, f.c);
+  const modal = f.events.find(event => event[0] === 'modal')[1];
+  assert.equal(modal.components.length, 5);
+  for (const row of modal.components) assert.equal(row.components[0].max_length, 1000);
+  await panels.component(f.submitted(modal), f.c);
+  const create = f.events.find(event => event[0] === 'create')[1];
+  assert.equal(create.parent, ids.category); assert.equal(create.topic, ids.actor);
+  assert.deepEqual(create.permissionOverwrites[0], { id: ids.guild, deny: [P.ViewChannel] });
+  assert.ok(create.permissionOverwrites.some(row => row.id === ids.support && row.allow.includes(P.ViewChannel)));
+  assert.ok(!create.permissionOverwrites.some(row => row.id === ids.legacySupport));
+  const tracked = f.db.prepare('SELECT * FROM ticket_panel_channels').get();
+  assert.equal(tracked.support_role_id, ids.support);
+  const publicPosts = f.events.filter(event => event[0] === 'send' && event[1] === ids.source);
+  assert.doesNotMatch(JSON.stringify(publicPosts), /Private account details/);
+  assert.doesNotMatch(JSON.stringify(f.events.filter(event => event[0] === 'reply')), /Private account details/);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM ticket_panel_forms').get().n, 0);
+  const privatePost = f.events.find(event => event[0] === 'send' && event[1] === tracked.channel_id)[2];
+  assert.equal(privatePost.embeds[0].toJSON().fields.length, 5);
+  assert.match(privatePost.embeds[0].toJSON().fields[0].value, /Private account details/);
+  await assert.rejects(panels.component(f.submitted(modal), f.c), /expired/);
+});
+
+test('modal submission rejects another member, revoked source access, expiry and disabled panels', async t => {
+  const f = fixture(t); await f.setup(['Question']); const button = await f.publish();
+  await panels.component(button, f.c); const modal = f.events.find(event => event[0] === 'modal')[1];
+  const impostor = f.submitted(modal); impostor.user = f.other.user; impostor.member = f.other;
+  await assert.rejects(panels.component(impostor, f.c), /expired/);
+  f.source.permissionsFor = who => who.id === f.actor.id ? new PermissionsBitField() : new PermissionsBitField(P.Administrator);
+  await assert.rejects(panels.component(f.submitted(modal), f.c), /cannot use/);
+  f.source.permissionsFor = () => new PermissionsBitField(P.Administrator);
+  f.db.prepare('UPDATE ticket_panel_forms SET expires_at=0').run();
+  await assert.rejects(panels.component(f.submitted(modal), f.c), /expired/);
+  await panels.component(button, f.c); const latest = f.events.filter(event => event[0] === 'modal').at(-1)[1];
+  await f.command('remove');
+  await assert.rejects(panels.component(f.submitted(latest), f.c), /expired/);
+  await assert.rejects(panels.component(button, f.c), /unavailable/);
+  assert.equal(f.events.filter(event => event[0] === 'create').length, 0);
+});
+
+test('panel opens enforce a member limit across panels, including simultaneous attempts', async t => {
+  const f = fixture(t); await f.setup(); const first = await f.publish();
+  const results = await Promise.allSettled([panels.component(first, f.c), panels.component({ ...first }, f.c)]);
+  assert.equal(results.filter(row => row.status === 'fulfilled').length, 1);
+  assert.equal(f.events.filter(event => event[0] === 'create').length, 1);
+  f.values.id = 'other'; await f.command('setup'); const second = await f.publish();
+  await assert.rejects(panels.component(second, f.c), /open ticket limit/);
+  f.values.limit = 2; await f.command('setup'); const updated = await f.publish();
+  assert.equal(await panels.component(updated, f.c), true);
+  assert.equal(f.events.filter(event => event[0] === 'create').length, 2);
+});
+
+test('legacy numeric-topic tickets count toward panel member limits', async t => {
+  const f = fixture(t); await f.setup(); const button = await f.publish();
+  f.channels.set('legacy', { id: 'legacy', type: ChannelType.GuildText, parentId: ids.legacyCategory, topic: ids.actor });
+  await assert.rejects(panels.component(button, f.c), /open ticket limit/);
+});
+
+test('removing a panel retains routed staff controls, original support role and transcript closure', async t => {
+  const f = fixture(t); await f.setup(['Question']); const button = await f.publish();
+  await panels.component(button, f.c); const modal = f.events.find(event => event[0] === 'modal')[1];
+  await panels.component(f.submitted(modal), f.c);
+  const tracked = f.db.prepare('SELECT * FROM ticket_panel_channels').get(); const target = f.channels.get(tracked.channel_id);
+  await f.command('remove');
+  assert.equal(f.db.prepare('SELECT enabled FROM ticket_panels').get().enabled, 0);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM ticket_panel_channels').get().n, 1);
+  const i = f.interaction(); i.channel = target; i.channelId = target.id;
+  f.values.subcommand = 'stafflock'; f.values.reason = 'Review';
+  await tickets.commands[0].execute(i, f.c);
+  assert.equal(f.events.find(event => event[0] === 'overwrite')[1], ids.support);
+  f.values.subcommand = 'rename'; f.values.name = 'account-review'; await tickets.commands[0].execute(i, f.c);
+  assert.equal(target.topic, ids.actor);
+  f.values.subcommand = 'close'; f.values.reason = 'Resolved';
+  await tickets.commands[0].execute(i, f.c);
+  const log = f.events.find(event => event[0] === 'send' && event[1] === ids.logs);
+  assert.match(log[2].files[0].attachment.toString(), /Private account details/);
+  assert.ok(f.events.findIndex(event => event === log) < f.events.findIndex(event => event[0] === 'delete'));
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM ticket_panel_channels').get().n, 0);
+});
+
+test('removed or reconfigured routing is rechecked before submission and invalid answers never create channels', async t => {
+  const f = fixture(t); await f.setup(['Question']); const button = await f.publish();
+  await panels.component(button, f.c); let modal = f.events.filter(event => event[0] === 'modal').at(-1)[1];
+  await assert.rejects(panels.component(f.submitted(modal, ' '), f.c), /answer must/);
+  await panels.component(button, f.c); modal = f.events.filter(event => event[0] === 'modal').at(-1)[1];
+  f.roles.delete(ids.support);
+  await assert.rejects(panels.component(f.submitted(modal), f.c), /support role/);
+  assert.equal(f.events.filter(event => event[0] === 'create').length, 0);
+});
