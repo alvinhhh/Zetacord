@@ -1,6 +1,6 @@
 {
   "name": "zetacord",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "description": "Discord community moderation, support tickets and games",
   "author": "zoom#9850",
   "license": "GPL-3.0-only",
@@ -8,7 +8,9 @@
   "private": true,
   "type": "commonjs",
   "main": "index.js",
-  "engines": { "node": ">=22.16.0" },
+  "engines": {
+    "node": ">=22.16.0"
+  },
   "scripts": {
     "start": "node --env-file-if-exists=.env index.js",
     "dev": "node --env-file-if-exists=.env --watch index.js",
@@ -16,7 +18,10 @@
     "test": "node --test"
   },
   "dependencies": {
+    "@napi-rs/canvas": "^1.2.1",
     "discord.js": "^14.28.1",
-    "mongoose": "^9.13.2"
+    "lavalink-client": "^2.11.2",
+    "mongoose": "^9.13.2",
+    "saxes": "^6.0.0"
   }
 }

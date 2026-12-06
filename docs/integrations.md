@@ -1,0 +1,57 @@
+# Music, feeds and optional services
+
+## Standalone music player
+
+Give Zetacord Connect and Speak in a regular guild voice channel. Start a Lavalink v4 server with Discord voice support, then set `LAVALINK_URL` (HTTP or HTTPS origin) and `LAVALINK_PASSWORD` in Zetacord’s environment. Use TLS when connecting across a network. Lavalink performs streaming and decoding. Provider links and search depend on its source managers, plugins and the provider's availability. [Lavalink configuration](https://lavalink.dev/configuration/config/file.html)
+
+For a predictable first track, put an HTTP audio file you control in the server library, enable the HTTP source on Lavalink and restart the bot with this local configuration.
+
+```json
+{
+  "integrations": {
+    "musicLibrary": { "intro": "https://media.example.org/intro.ogg" },
+    "musicLyrics": { "intro": "Lyrics or notes for the recording." }
+  }
+}
+```
+
+Choose a text search source using `integrations.musicSearch`. The default is `scsearch`; `ytsearch`, `ytmsearch` and `spsearch` require a Lavalink node that implements the relevant provider.
+
+Join a voice channel and run `/music play query:library:intro` or `!play library:intro`. `/music library` lists names. `/music lyrics` reads operator-supplied text. Keep signed and credential-bearing URLs out of the library. A provider may expose the source URI through track metadata.
+
+Use `/music queue`, `now`, `search`, `pause`, `resume`, `seek`, `volume`, `loop`, `filter`, `skip`, `move`, `remove` or `shuffle` in the same voice channel. Members can vote to skip. Set `role.dj` to allow shared playback controls. Manage Server and the sole listener also qualify. `/music playlist` saves and replays personal lists. `like`, `liked` and `history` store favorites and recent titles. The current queue and skip votes last for the player session. Prefix shortcuts include `!p`, `!q`, `!np` and `!dc`.
+
+## Social alerts
+
+Use `/feed add` with a provider, account and destination. The initial read establishes a baseline. Subsequent checks post new entries oldest first. `/feed list` shows subscription IDs and delivery failures. `/feed remove` stops a subscription. New items that leave a provider's recent-results window between successful polls can be missed.
+
+| Provider | Account field | Operator configuration |
+| --- | --- | --- |
+| YouTube | Channel ID beginning with UC | Public uploads feed |
+| Bluesky | Public account handle | Public author feed |
+| Steam | Numeric app ID | Public game news |
+| RSS, podcast | Configured short name | Set the name under `integrations.rss` to a trusted HTTPS Atom or RSS URL |
+| Reddit | Subreddit name | `REDDIT_ACCESS_TOKEN` for the Reddit API |
+| X | Numeric user ID | `X_BEARER_TOKEN` with timeline access |
+| Twitch | Broadcaster login | `TWITCH_CLIENT_ID` and `TWITCH_CLIENT_SECRET` |
+| Kick | Channel slug | `KICK_CLIENT_ID` and `KICK_CLIENT_SECRET` with channel-read access |
+| Instagram | Local account alias | Set `INSTAGRAM_GRAPH_VERSION` and `INSTAGRAM_TOKEN_<ALIAS>` for an authorized professional account |
+| TikTok | Local account alias | Set `TIKTOK_TOKEN_<ALIAS>` for an authorized account with video-list access |
+
+Uppercase account aliases in environment variable names. Operators supply and renew account tokens. Twitch and Kick application grants refresh automatically. Add sources only after the provider permissions you need have been granted.
+
+## Creative commands
+
+`/creative ask` submits one user-entered request to OpenAI. `/creative image` generates an image. Responses are private. Manage Server can maintain named characters with `/creative character`; naming a character includes its configured description in the request. Requests exclude channel history. Ask uses the Responses API with storage disabled. Image requests require a model that returns base64 image data. [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create) · [Images API](https://developers.openai.com/api/reference/resources/images)
+
+Both features start disabled. To enable one, set `OPENAI_API_KEY`, `ZETACORD_AI_TEXT_MODEL` or `ZETACORD_AI_IMAGE_MODEL`, and its positive integer `ZETACORD_AI_TEXT_DAILY_LIMIT` or `ZETACORD_AI_IMAGE_DAILY_LIMIT`. Limits count attempts across the server. Each member can submit up to ten text and two image requests per UTC day within those budgets. The provider bills the operator's account under its own terms.
+
+## Membership roles
+
+If your Discord application is eligible for monetization, create user subscription SKUs in the Developer Portal and configure `integrations.memberships` as an object mapping each SKU ID to a role ID. Give Zetacord Manage Roles and place its role above the subscription roles. `/membership plans` displays Discord purchase buttons for available user subscriptions. `/membership sync` checks the member's Discord entitlements and applies the matching roles. The bot periodically reconciles its own grants, including after restarts. Ordinary commands work without purchasing a plan. Checkout, eligibility, pricing, cancellation and payouts are handled by Discord. [Discord app subscriptions](https://docs.discord.com/developers/monetization/implementing-app-subscriptions)
+
+## Appearance, birthdays and reputation
+
+`/appearance settings` changes the local prefix, embed color and bot activity. An empty prefix in configuration or the command's `off` setting disables prefix commands. Enable Message Content to use a prefix. Manage Server can change the bot nickname, and the configured bot owner can change the account avatar or banner. `/rankcard style` saves two colors for an enrolled member's XP card.
+
+`/birthday set` records a month and day. `/birthday upcoming` lists upcoming opt-in birthdays. Manage Server chooses an announcement channel and members can withdraw with `/birthday remove`. Announcements follow UTC, including February 29 in leap years. `/reputation give` lets each member thank one other member per UTC day. Reputation, XP, staff-awarded points and spendable coins are separate balances.

@@ -104,6 +104,7 @@ const safeRolePermissions = [
 
 async function selfRole(guild, context, key) {
   const id = context.config.role?.[key];
+  if (key !== 'subscription' && Object.values(context.config.integrations?.memberships || {}).includes(id)) fail('This role is reserved for subscriptions.');
   if (!id || id === context.config.role?.support || id === context.config.role?.muted ||
       (key !== 'member' && id === context.config.role?.member)) {
     fail('That self-service role is not configured safely.');
