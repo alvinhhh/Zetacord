@@ -17,7 +17,7 @@ const ROLE = '100000000000000006';
 const OTHER = '100000000000000007';
 
 function role(id, position, guild) {
-  return { id, position, guild, managed: false, comparePositionTo(other) { return position - other.position; } };
+  return { id, position, guild, permissions: new PermissionsBitField(), managed: false, comparePositionTo(other) { return position - other.position; } };
 }
 function memoryStore() {
   const records = [], mutes = new Map(), locks = new Map();
@@ -86,7 +86,7 @@ function fixture(overrides = {}) {
   guild.bans = {
     async create(id, options) { calls.push(['ban', id, options]); },
     async remove(id, reason) { calls.push(['unban', id, reason]); },
-    async fetch(id) { calls.push(['fetch-ban', id]); return { user: { id, username: 'banned' } }; },
+    async fetch(options) { calls.push(['fetch-ban', options]); return { user: { id: options.user, username: 'banned' } }; },
   };
   const overwrites = new Map();
   const channel = {
@@ -109,7 +109,7 @@ function fixture(overrides = {}) {
       },
     },
   };
-  guild.channels = { async fetch(id) { if (id !== CHANNEL) throw new Error(); return channel; } };
+  guild.channels = { async fetch(id) { if (!id) return new Map([[CHANNEL, channel]]); if (id !== CHANNEL) throw new Error(); return channel; } };
   const options = { user: target.user, reason: 'Test reason', duration: '30m', amount: 5, 'user-id': TARGET, confirm: true };
   const interaction = {
     guild, user: actor.user, channelId: CHANNEL, deferred: false, replied: false,
@@ -126,9 +126,9 @@ function fixture(overrides = {}) {
     run: name => commands.find(command => command.data.name === name).execute(interaction, context) };
 }
 
-test('all 12 slash definitions serialize with default moderation permissions', () => {
-  assert.equal(commands.length, 12);
-  assert.equal(new Set(commands.map(command => command.data.name)).size, 12);
+test('all 13 slash definitions serialize with default moderation permissions', () => {
+  assert.equal(commands.length, 13);
+  assert.equal(new Set(commands.map(command => command.data.name)).size, 13);
   for (const command of commands) {
     const data = command.data.toJSON();
     assert.ok(data.default_member_permissions);
@@ -508,4 +508,189 @@ test('concurrent operations for the same target execute serially', async () => {
     exclusive('test-target', async () => { seen.push(3); }),
   ]);
   assert.deepEqual(seen, [1, 2, 3]);
+});
+
+test('baninfo reads fresh Discord ban data privately and requires both ban permissions', async () => {
+  const f = fixture();
+  f.guild.bans.fetch = async options => {
+    assert.deepEqual(options, { user: TARGET, force: true, cache: false });
+    return { user: f.target.user, reason: 'Review completed' };
+  };
+  await f.run('baninfo');
+  assert.match(f.interaction.output.content, /Review completed/);
+  assert.equal(f.calls[0][1].flags, MessageFlags.Ephemeral);
+  for (const member of [f.actor, f.bot]) {
+    const before = member.permissions;
+    member.permissions = new PermissionsBitField();
+    await f.run('baninfo');
+    assert.doesNotMatch(f.interaction.output.content, /Review completed/);
+    member.permissions = before;
+  }
+  assert.equal(f.store.records.length, 0);
+});
+
+test('ban, softban and kick previews preserve state and respect target hierarchy', async () => {
+  for (const name of ['ban', 'softban', 'kick']) {
+    const f = fixture();
+    f.options.preview = true;
+    await f.run(name);
+    assert.match(f.interaction.output.content, /Preview/);
+    assert.equal(f.store.records.length, 0);
+    assert.equal(f.calls.some(([action]) => ['ban', 'unban', 'kick', 'log'].includes(action)), false);
+    f.guild.ownerId = TARGET;
+    await f.run(name);
+    assert.match(f.interaction.output.content, /owner/);
+  }
+});
+
+test('redelivery and old interactions cannot repeat a moderation mutation', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const moderation = require('../src/moderation');
+  const f = fixture(), db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  moderation.init(db);
+  f.context.db = db;
+  f.interaction.id = 'request';
+  f.interaction.createdTimestamp = Date.now();
+  await Promise.all([f.run('purge'), f.run('purge')]);
+  assert.equal(f.calls.filter(([action]) => action === 'purge').length, 1);
+  moderation.tick(f.client, f.context, Date.now() + 86_400_001);
+  f.interaction.createdTimestamp -= 16 * 60_000;
+  await f.run('purge');
+  assert.match(f.interaction.output.content, /expired/);
+  assert.equal(f.calls.filter(([action]) => action === 'purge').length, 1);
+});
+
+test('moderation rechecks permissions after waiting for another action on the target', async () => {
+  const f = fixture();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const blocker = exclusive(`member:${GUILD}:${TARGET}`, () => gate);
+  const queued = f.run('ban');
+  await new Promise(resolve => setImmediate(resolve));
+  f.actor.permissions = new PermissionsBitField();
+  release();
+  await Promise.all([queued, blocker]);
+  assert.match(f.interaction.output.content, /permission/);
+  assert.equal(f.calls.some(([type]) => type === 'ban'), false);
+});
+
+test('known Discord mute refusals clear the pending deadline; ambiguous timeouts keep it', async () => {
+  for (const [error, expected] of [[{status: 403}, 0], [{code: 50013}, 0], [{status: 502}, 1]]) {
+    const f = fixture();
+    f.target.disableCommunicationUntil = async () => { throw error; };
+    await f.run('mute');
+    assert.equal(f.store.mutes.size, expected);
+    assert.equal(f.store.records.length, 0);
+  }
+});
+
+test('failed private delivery after a ban retries the receipt without repeating the ban', async () => {
+  const f = fixture();
+  f.interaction.editReply = async () => { throw Error('reply unavailable'); };
+  f.interaction.followUp = async p => { f.interaction.output = p; };
+  await f.run('ban');
+  assert.match(f.interaction.output.content, /^Banned/);
+  assert.equal(f.interaction.output.flags, MessageFlags.Ephemeral);
+  assert.equal(f.calls.filter(([kind]) => kind === 'ban').length, 1);
+  assert.equal(f.store.records.length, 1);
+});
+
+test('a configured mute role cannot grant moderation privileges through a role or a channel', async () => {
+  for (const channelOverride of [false, true]) {
+    const f = fixture({role: {muted: ROLE}});
+    if (channelOverride) f.channel.permissionOverwrites.cache.set(ROLE, {
+      allow: new PermissionsBitField(P.ManageMessages), deny: new PermissionsBitField(),
+    });
+    else f.mutedRole.permissions = new PermissionsBitField(P.Administrator);
+    await f.run('mute');
+    assert.match(f.interaction.output.content, /moderation|administrative/i);
+    assert.equal(f.store.mutes.size, 0);
+    assert.equal(f.calls.some(([name]) => name === 'role-add'), false);
+  }
+});
+
+test('unlock preserves permission bits another moderator changed after locking', async () => {
+  const f = fixture();
+  await f.run('lock');
+  const overwrite = f.channel.permissionOverwrites.cache.get(GUILD);
+  overwrite.deny.remove(P.CreatePublicThreads);
+  overwrite.allow.add(P.CreatePublicThreads);
+  await f.run('unlock');
+  assert.equal(overwrite.allow.has(P.CreatePublicThreads), true);
+  assert.ok(!Object.hasOwn(f.calls.filter(([kind]) => kind === 'overwrite').at(-1)[2], 'CreatePublicThreads'));
+  assert.equal(f.store.locks.size, 0);
+});
+
+test('a confirmed lock refusal releases the snapshot and an uncertain outcome retains it', async () => {
+  for (const [error, size] of [[{code:50013},0], [Error('connection interrupted'),1]]) {
+    const f = fixture();
+    f.channel.permissionOverwrites.edit = async () => { throw error; };
+    await f.run('lock');
+    assert.equal(f.store.locks.size, size);
+    assert.equal(f.store.records.length, 0);
+  }
+});
+
+test('a moderation mute cannot assign the server support or subscription role', async () => {
+  const f = fixture({role:{muted:ROLE,support:ROLE}});
+  await f.run('mute');
+  assert.match(f.interaction.output.content, /separate muted role/);
+  assert.equal(f.calls.some(([name]) => name === 'role-add'), false);
+  delete f.context.config.role.support;
+  f.context.config.integrations = {memberships:{paid:ROLE}};
+  await f.run('mute');
+  assert.match(f.interaction.output.content, /separate muted role/);
+  assert.equal(f.calls.some(([name]) => name === 'role-add'), false);
+});
+
+test('unmute after a configuration change removes only the role in the saved punishment', async () => {
+  const f = fixture({ role:{muted:ROLE} });
+  await f.run('mute');
+  f.context.config.role.muted = OTHER;
+  f.target.roles.cache.set(OTHER, {});
+  await f.run('unmute');
+  assert.equal(f.target.roles.cache.has(ROLE), false);
+  assert.equal(f.target.roles.cache.has(OTHER), true);
+  assert.equal(f.store.mutes.size, 0);
+});
+
+test('a process exit between Discord accepting a purge and storing its case cannot repeat the purge', async t => {
+  const { spawnSync } = require('node:child_process');
+  const { mkdtempSync, readFileSync, rmSync } = require('node:fs');
+  const { join } = require('node:path');
+  const { tmpdir } = require('node:os');
+  const { DatabaseSync } = require('node:sqlite');
+  const dir = mkdtempSync(join(tmpdir(), 'zetacord-purge-restart-'));
+  t.after(() => rmSync(dir, {force:true,recursive:true}));
+  const file = join(dir,'state.sqlite'), effects = join(dir,'accepted');
+  const when = Date.now();
+  const worker = `
+    const { DatabaseSync } = require('node:sqlite');
+    const { appendFileSync } = require('node:fs');
+    const { ChannelType, PermissionsBitField, PermissionFlagsBits:P } = require('discord.js');
+    const moderation = require(process.argv[1]);
+    const [file,effects,guildId,actorId,channelId,time] = process.argv.slice(2);
+    const db = new DatabaseSync(file);
+    db.exec('PRAGMA journal_mode=WAL');
+    moderation.init(db);
+    const bot = {permissions:new PermissionsBitField(P.Administrator)};
+    const guild = {id:guildId,roles:{fetch:async()=>{}},members:{fetch:async()=>bot,fetchMe:async()=>bot}};
+    guild.channels = {fetch:async()=>({guild,type:ChannelType.GuildText,permissionsFor:m=>m.permissions,
+      bulkDelete:async()=>{appendFileSync(effects,'purged');process.exit(19);}})};
+    const interaction = {id:'restart-request',createdTimestamp:Number(time),guild,channelId,user:{id:actorId},inGuild:()=>true,
+      deferReply:async()=>{},options:{getChannel:()=>null,getInteger:()=>5,getString:()=>'Reason'}};
+    moderation.commands.find(c=>c.data.name==='purge').execute(interaction,{db,config:{server:{id:guildId}},moderationStore:{}});
+  `;
+  const result = spawnSync(process.execPath, ['-e',worker,require.resolve('../src/moderation'),file,effects,GUILD,ACTOR,CHANNEL,String(when)], {encoding:'utf8'});
+  assert.equal(result.status, 19, result.stderr);
+  assert.equal(readFileSync(effects,'utf8'), 'purged');
+  const f = fixture();
+  f.context.db = new DatabaseSync(file);
+  t.after(() => f.context.db.close());
+  require('../src/moderation').init(f.context.db);
+  Object.assign(f.interaction,{id:'restart-request',createdTimestamp:when});
+  await f.run('purge');
+  assert.match(f.interaction.output.content, /already received/);
+  assert.equal(f.calls.filter(([action]) => action === 'purge').length, 0);
 });

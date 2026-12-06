@@ -1,8 +1,9 @@
 'use strict';
 
-const { EmbedBuilder } = require('discord.js');
-const { configuredGuild, display, truncate } = require('./core');
+const { EmbedBuilder, PermissionFlagsBits: P } = require('discord.js');
+const { configuredGuild, display, truncate, assertRole, assertMuteRoleConfig, assertSafeMuteRole } = require('./core');
 const { getStore, closeStore } = require('./store');
+const { assertStaffAudience } = require('../administration/common');
 
 const locks = new Map();
 async function exclusive(key, action) {
@@ -45,8 +46,13 @@ async function sendLog(guild, context, record) {
   const id = context.config.channel?.logs;
   if (!id) return true;
   try {
-    const channel = await guild.channels.fetch(id);
+    const channel = await guild.channels.fetch(id, { force: true });
     if (channel?.guild?.id !== guild.id || !channel.isTextBased() || !channel.send) return false;
+    const support = context.config.role?.support;
+    const supportIDs = Array.isArray(support) ? support : [support].filter(Boolean);
+    const bot = await guild.members.fetchMe({ force: true });
+    await assertStaffAudience(guild, channel, bot.id, supportIDs,
+      [P.Administrator, P.MoveMembers, P.ManageGuild, P.ModerateMembers, P.BanMembers, P.KickMembers]);
     await channel.send({ embeds: [logEmbed(record)], allowedMentions: { parse: [] } });
     return true;
   } catch { return false; }
@@ -72,21 +78,37 @@ async function processDueMutes(client, context, store, now = new Date()) {
       if (!current || new Date(current.expiresAt) > now) return;
       const guild = client.guilds.cache.get(record.serverID);
       if (!guild || !configuredGuild(context.config, guild.id) || guild.available === false) return;
+      const savedExpiry = await store.getMuteExpiry?.(current);
+      if (savedExpiry) {
+        // The Discord action and case already completed before an interrupted cleanup.
+        await store.removeMute(guild.id, current.userID, current);
+        await sendLog(guild, context, savedExpiry);
+        return;
+      }
       let member;
       try { member = await guild.members.fetch({ user: record.userID, force: true }); }
       catch (error) { if (Number(error.code) !== 10007) throw error; }
       if (member && member.guild?.id !== guild.id) return;
       if (member && current.kind === 'role' && member.roles.cache.has(current.roleID)) {
+        assertMuteRoleConfig(context.config, current.roleID);
+        const configuredRole = context.config.role?.muted;
+        if (configuredRole && configuredRole !== current.roleID) throw new Error('The muted role configuration changed.');
+        const role = await guild.roles.fetch(current.roleID, { force: true });
+        const bot = await guild.members.fetchMe({ force: true });
+        assertRole(guild, bot, bot, role);
+        // A former muted role may have been repurposed since the mute was saved.
+        await assertSafeMuteRole(guild, role);
         await member.roles.remove(current.roleID, 'Mute expired');
       }
       // Discord expires native timeouts itself. Never clear a newer timeout set outside the bot.
       const laterTimeout = current.kind === 'timeout' && member?.communicationDisabledUntilTimestamp > new Date(current.expiresAt).getTime() + 1000;
-      const expired = makeRecord(guild, { id: record.userID, username: record.userName },
+      let expired = makeRecord(guild, { id: current.userID, username: current.userName },
         client.user, laterTimeout ? 'Mute expired' : 'Unmute',
         laterTimeout ? 'Saved mute expired; a later Discord timeout remains active.' : 'Mute expired');
       // Keep the deadline for retry when saving the expiry fails.
-      await store.append(expired);
-      await store.removeMute(guild.id, record.userID);
+      if (store.appendMuteExpiry) expired = await store.appendMuteExpiry(current, expired);
+      else await store.append(expired);
+      await store.removeMute(guild.id, current.userID, current);
       await sendLog(guild, context, expired);
     }); } catch {
       console.error('A saved mute could not be expired; it will be retried.');

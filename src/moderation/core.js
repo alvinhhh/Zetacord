@@ -58,6 +58,32 @@ function assertRole(guild, actor, bot, role) {
   }
 }
 
+function assertMuteRoleConfig(config, roleID) {
+  const reserved = [config.role?.support, config.role?.member, ...Object.values(config.integrations?.memberships || {})];
+  if (reserved.includes(roleID)) throw new ModerationError('Configure a separate muted role from support, member and subscription roles.');
+}
+
+async function assertSafeMuteRole(guild, role) {
+  if (!role || role.guild?.id !== guild.id || role.id === guild.id || role.managed || !role.permissions?.has) {
+    throw new ModerationError('Configure a muted role in this server that the bot can assign.');
+  }
+  const privileged = [P.Administrator, P.ManageGuild, P.ManageRoles, P.ManageChannels,
+    P.BanMembers, P.KickMembers, P.ModerateMembers, P.ManageWebhooks, P.ManageMessages,
+    P.ManageThreads, P.ManageEvents, P.ManageGuildExpressions, P.ViewAuditLog,
+    P.ManageNicknames, P.MoveMembers, P.MuteMembers, P.DeafenMembers];
+  const unsafe = permissions => privileged.some(permission => permissions.has(permission));
+  if (unsafe(role.permissions)) {
+    throw new ModerationError('The muted role must not grant moderation or administrative permissions.');
+  }
+  const channels = await guild.channels.fetch();
+  for (const channel of channels.values()) {
+    const overwrite = channel?.permissionOverwrites?.cache.get(role.id);
+    if (overwrite && unsafe(overwrite.allow)) {
+      throw new ModerationError('The muted role must not have channel overrides that grant moderation permissions.');
+    }
+  }
+}
+
 function display(user) {
   return user.tag || user.username || user.id;
 }
@@ -76,4 +102,4 @@ function truncate(value, limit) {
 }
 
 module.exports = { ModerationError, MAX_TIMEOUT, MAX_ROLE_MUTE, parseDuration, has,
-  requirePermission, assertTarget, assertRole, display, auditReason, configuredGuild, truncate };
+  requirePermission, assertTarget, assertRole, assertMuteRoleConfig, assertSafeMuteRole, display, auditReason, configuredGuild, truncate };

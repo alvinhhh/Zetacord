@@ -15,7 +15,7 @@ function schemas(mongoose) {
     kind: { type: String, enum: ['role', 'timeout'], required: true },
     roleID: String, expiresAt: { type: Date, required: true },
     state: { type: String, enum: ['pending', 'active'], required: true },
-    moderatorID: String, createdAt: Date,
+    moderatorID: String, createdAt: Date, expiryLogID: mongoose.Schema.Types.ObjectId,
   }, { collection: 'moderation_punishments', bufferCommands: false });
   // Expiry is processed explicitly; a TTL index would remove records before unmuting.
   punishment.index({ serverID: 1, expiresAt: 1 });
@@ -32,8 +32,28 @@ function createStore(connection, mongoose) {
   const Punishment = connection.models.ZetacordPunishment || connection.model('ZetacordPunishment', definitions.punishment);
   const Lock = connection.models.ZetacordLock || connection.model('ZetacordLock', definitions.lock);
   const key = (guildID, userID) => `${guildID}:${userID}`;
+  const muteFilter = record => ({
+    _id: key(record.serverID, record.userID), serverID: record.serverID, userID: record.userID,
+    expiresAt: record.expiresAt,
+    createdAt: record.createdAt ?? { $exists: false },
+  });
   return {
+    available: () => connection.readyState === 1,
     append: record => Log.create(record),
+    getMuteExpiry: record => record.expiryLogID
+      ? Log.findOne({ _id: record.expiryLogID, serverID: record.serverID, userID: record.userID }).lean().exec()
+      : Promise.resolve(null),
+    async appendMuteExpiry(mute, record) {
+      const filter = muteFilter(mute);
+      // Allocate at expiry time to preserve the existing ObjectId history order.
+      // Persist the ID first so a lost acknowledgement or failed cleanup can retry.
+      const saved = await Punishment.findOneAndUpdate({ ...filter, expiryLogID: null },
+        { $set: { expiryLogID: new mongoose.Types.ObjectId() } }, { new: true }).lean().exec()
+        || await Punishment.findOne(filter).lean().exec();
+      if (!saved?.expiryLogID) throw new Error('The saved mute changed before its expiry could be recorded.');
+      return Log.findOneAndUpdate({ _id: saved.expiryLogID, serverID: mute.serverID, userID: mute.userID }, { $setOnInsert: record },
+        { upsert: true, new: true, setDefaultsOnInsert: false }).lean().exec();
+    },
     async history(serverID, userID, page, size) {
       const filter = { serverID, userID };
       const [records, count] = await Promise.all([
@@ -49,7 +69,8 @@ function createStore(connection, mongoose) {
     getMute: (guildID, userID) => Punishment.findOne({ _id: key(guildID, userID), serverID: guildID, userID }).lean().exec(),
     createMute: record => Punishment.create({ ...record, _id: key(record.serverID, record.userID), state: 'pending' }),
     activateMute: (guildID, userID) => Punishment.updateOne({ _id: key(guildID, userID), serverID: guildID }, { $set: { state: 'active' } }).exec(),
-    removeMute: (guildID, userID) => Punishment.deleteOne({ _id: key(guildID, userID), serverID: guildID }).exec(),
+    removeMute: (guildID, userID, current) => Punishment.deleteOne(current
+      ? muteFilter(current) : { _id: key(guildID, userID), serverID: guildID }).exec(),
     dueMutes: (guildIDs, now) => Punishment.find({ serverID: { $in: guildIDs }, expiresAt: { $lte: now } }).sort({ expiresAt: 1 }).lean().exec(),
     getLock: (guildID, channelID) => Lock.findOne({ _id: key(guildID, channelID), serverID: guildID }).lean().exec(),
     createLock: record => Lock.create({ ...record, _id: key(record.serverID, record.channelID) }),
@@ -87,7 +108,9 @@ async function getStore(context) {
     stores.set(owner, promise);
     promise.catch(() => stores.delete(owner));
   }
-  return promise;
+  const store = await promise;
+  if (!store.available()) throw new ModerationError('The moderation database is unavailable. Try again after the connection is restored.');
+  return store;
 }
 
 async function closeStore(context) {
