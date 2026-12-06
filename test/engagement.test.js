@@ -25,7 +25,10 @@ function entry(user, id = 'draw', guild = 'g', now = 2000) {
 function interaction(subcommand, values = {}, permissions = 0n) {
   const replies = [];
   const i = { id: `interaction${++serial}`, guildId: 'g', channelId: 'channel', user: { id: 'alice', bot: false },
-    guild: { id: 'g', ownerId: 'owner', members: { async fetch(id) { assert.ok(i.deferred, 'defer before member fetch'); return { id }; } } },
+    guild: { id: 'g', ownerId: 'owner', members: { async fetch(value) {
+      assert.ok(i.deferred, 'defer before member fetch'); const id = typeof value === 'string' ? value : value.user;
+      return { id, user: { id, bot: false }, roles: { cache: new Map() } };
+    } } },
     channel: { isThread: () => false }, memberPermissions: new PermissionsBitField(permissions), appPermissions: new PermissionsBitField(P.ViewChannel | P.SendMessages),
     options: { getSubcommand: () => subcommand, getUser: name => values[name] ?? null,
       getInteger: name => values[name] ?? null, getString: name => values[name] ?? null,
@@ -208,7 +211,9 @@ test('empty giveaways end cleanly; open giveaways cannot reroll', () => {
 test('tick finalizes overdue giveaways durably, retries delivery with backoff, and never redraws', async () => {
   start(); entry('alice');
   let calls = 0; let fail = true; const edits = [];
-  const client = { user: { id: 'bot' }, channels: { async fetch() {
+  const client = { user: { id: 'bot' }, guilds: { cache: new Map([['g', { id: 'g', members: { async fetch({ user }) {
+    return { user: { id: user, bot: false }, roles: { cache: new Map() } };
+  } } }]]) }, channels: { async fetch() {
     calls++; if (fail) throw new Error('offline');
     return { guildId: 'g', messages: { async fetch() { return { author: { id: 'bot' }, async edit(data) { edits.push(data); } }; } } };
   } } };
@@ -232,6 +237,7 @@ test('tick honors configured guild scope and drops overlapping tick calls', asyn
   const client = { user: { id: 'bot' }, channels: { async fetch() { calls++; await wait; throw new Error('offline'); } } };
   const first = feature.tick(client, { db, config: { server: { id: 'g' } } }, 61000);
   await feature.tick(client, { db }, 61000);
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(calls, 1); release(); await first;
   assert.equal(store.giveaway(db, 'other', 'draw').status, 'open');
 });

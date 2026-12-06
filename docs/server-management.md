@@ -72,7 +72,7 @@ Daily aggregates persist for 90 days; lifetime totals remain until administrator
 
 ## Integration
 
-Add `require('./server-management')` to the catalog. The feature exports `commands`, `init`, `ready`, `memberAdd`, `memberRemove`, `message`, `reaction`, `reactionRemove`, `component`, `voiceStateUpdate`, `tick`, and the additional hooks below. Each command uses `{ data, execute(interaction, context) }`. `component` returns false for unrelated controls; `reaction`/`reactionRemove` return false for unrelated panels/emojis.
+The bot listens for the following Discord events and checks the configured guild before forwarding them.
 
 | Discord event | Feature call |
 | --- | --- |
@@ -94,10 +94,10 @@ Add `require('./server-management')` to the catalog. The feature exports `comman
 | Shard resume/configured guild available | `ready(client, context)` to establish fresh baselines |
 | Every 15–30 seconds | `tick(client, context, Date.now())` |
 
-Check configured-server scope before forwarding. Fetch reaction/message/user partials before forwarding reactions. Supply full cached/fetched member role sets for member updates. There is no bulk-message-delete hook; forward each available message to `messageDelete` if wanted. Invite deletion intentionally does not erase the previous snapshot: the next join needs to detect its disappearance. No historical audit-log fetch/poll is performed.
+Deleted invites remain in the previous snapshot until the next join so attribution can detect their disappearance. Activity and audit baselines start when the bot connects.
 
 Required intents depend on enabled functions: `Guilds`, privileged `GuildMembers`, `GuildMessages`, `GuildMessageReactions`, `GuildVoiceStates`, `GuildInvites`, and `GuildModeration` for live audit entries. Enable privileged Guild Members in the developer portal. **View Audit Log** is required for live audit events; **Manage Server** is required for invite snapshots. Role management needs **Manage Roles** and hierarchy. Posting needs **View Channel**, **Send Messages**, **Embed Links**, plus **Read Message History** and **Add Reactions** for reaction menus. Use message/channel/reaction/user partials for uncached reactions/deletions. Suppress and sanitize event errors through the host's existing error handler, including rejected ready/tick promises.
 
-Tick calls do not overlap on the same connection. Activity maintenance runs at most once per minute; role jobs and feeds run every tick. There is no cross-process lease. Register the new slash commands after integration. This implementation does not modify the catalog or host dispatcher.
+Tick calls do not overlap on the same connection. Activity maintenance runs at most once per minute; role jobs and feeds run every tick. Use one bot process per database. Run `npm run register` after updating command definitions.
 
 Run focused verification with `node --test test/server-management.test.js`. Tests use real in-memory SQLite and mocked Discord objects; they establish local behavior, not live gateway delivery or server permission configuration. A Discord smoke test remains necessary.

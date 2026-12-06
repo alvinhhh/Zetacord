@@ -1,6 +1,7 @@
 const { SlashCommandBuilder, MessageFlags } = require('discord.js');
 const store = require('./arcade/store');
 const catalog = require('./arcade/catalog');
+const careers = require('./arcade/careers');
 const { items, crops, rods, locations, species, achievements } = catalog;
 const choices = entries => Object.entries(entries).map(([value, item]) => ({ name: item.name, value }));
 const itemName = id => items[id]?.name || (/^rod_[23]$/.test(id) ? rods[Number(id.slice(-1))].name : id);
@@ -13,6 +14,7 @@ const GUIDE = [
   '`shop` lists seeds, pet food, and rods. Use the item ID with `buy`. Use `inventory` and `sell` for catches, crops, and ruins fragments.',
   '`adopt` a cat (60 coins), owl (80), or otter (80). `care` feeds or plays; `train` uses one pet food every 30 minutes. Healthy pets at training level 3 double catches and add an adventure supply.',
   '`adventure` starts a three-choice journey. Repeat it with a choice from the current scene. Choices expire after 20 minutes; new journeys open every 30 minutes.',
+  '`jobs` shows careers. Choose with `job`, earn coins/XP with `shift`, and review an optional career-rank reset with `prestige`.',
   '`profile` and `achievements` show arcade progress. Arcade XP is separate from server chat XP. Coins use the server economy; no paid entry, wagering, or cash rewards.',
 ].join('\n');
 
@@ -40,7 +42,7 @@ function resultText(r) {
   return `${text}\nServer coins: ${r.coins} · Arcade level ${r.level} · XP ${r.xp}`;
 }
 
-const data = new SlashCommandBuilder().setName('arcade').setDescription('Fishing, farming, pets, and adventures').setDMPermission(false)
+const data = new SlashCommandBuilder().setName('arcade').setDescription('Fishing, farming, pets, adventures, and careers').setDMPermission(false)
   .addSubcommand(s => s.setName('guide').setDescription('Read commands and game rules'))
   .addSubcommand(s => s.setName('start').setDescription('Collect starter equipment and supplies once'))
   .addSubcommand(s => s.setName('profile').setDescription('View arcade progress and server coins'))
@@ -73,7 +75,13 @@ const data = new SlashCommandBuilder().setName('arcade').setDescription('Fishing
   .addSubcommand(s => s.setName('adventure').setDescription('Start or continue a three-stage adventure')
     .addStringOption(o => o.setName('choice').setDescription('Choice from the current scene (omit to view or start)')
       .addChoices(...catalog.scenes.flatMap(scene => scene.choices).map(value => ({ name: value, value })))))
-  .addSubcommand(s => s.setName('achievements').setDescription('View arcade achievements and coin rewards'));
+  .addSubcommand(s => s.setName('achievements').setDescription('View arcade achievements and coin rewards'))
+  .addSubcommand(s => s.setName('jobs').setDescription('View careers, advancement, and prestige rules'))
+  .addSubcommand(s => s.setName('job').setDescription('Choose a career; keeps progress and shift cooldown')
+    .addStringOption(o => o.setName('career').setDescription('Career').setRequired(true).addChoices(...choices(careers.jobs))))
+  .addSubcommand(s => s.setName('shift').setDescription('Work a career shift; one every 30 minutes'))
+  .addSubcommand(s => s.setName('prestige').setDescription('Review optional career prestige, then explicitly confirm')
+    .addStringOption(o => o.setName('confirm').setDescription('Confirmation token from the prestige preview').setMinLength(24).setMaxLength(24)));
 
 async function execute(i, context) {
   const reply = content => i.reply({ content, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
@@ -82,6 +90,13 @@ async function execute(i, context) {
   const action = i.options.getSubcommand();
   try {
     if (action === 'guide') return reply(GUIDE);
+    if (action === 'jobs') return reply(careers.describe(db, guild, user));
+    if (['job', 'shift', 'prestige'].includes(action)) {
+      const token = action === 'prestige' ? i.options.getString('confirm') : null;
+      const kind = action === 'job' ? 'choose' : action === 'shift' ? 'shift' : token === null ? 'preview' : 'prestige';
+      const args = kind === 'choose' ? { career: i.options.getString('career', true) } : kind === 'shift' ? {} : { channel: i.channelId, ...(kind === 'prestige' ? { token } : {}) };
+      return reply(careers.text(careers.perform(db, { guild, user, interaction: i.id, action: kind, args, now })));
+    }
     if (action === 'profile') {
       const p = store.profile(db, guild, user, now);
       return reply(`**Arcade profile**\nLevel ${p.level} · XP ${p.xp}/${p.nextXP}\nServer coins: ${p.coins}\n` +
@@ -120,4 +135,4 @@ async function execute(i, context) {
   }
 }
 
-module.exports = { init: store.init, commands: [{ data, execute }] };
+module.exports = { init: careers.init, commands: [{ data, execute }] };

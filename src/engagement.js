@@ -2,6 +2,7 @@ const { SlashCommandBuilder, MessageFlags, PermissionFlagsBits: P, ActionRowBuil
   ModalBuilder, TextInputBuilder, TextInputStyle, escapeMarkdown } = require('discord.js');
 const store = require('./engagement/store');
 const voiceXP = require('./engagement/voice');
+const giveawayDraws = require('./engagement/giveaways');
 const { selfRole } = require('./administration/common');
 
 const privateReply = content => ({ content, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
@@ -98,9 +99,13 @@ sub(giveaway, 'start', 'Post a timed giveaway (Manage Server)', s => s
   .addStringOption(o => o.setName('prize').setDescription('Prize description').setRequired(true).setMaxLength(200))
   .addIntegerOption(o => o.setName('minutes').setDescription('Duration in minutes (up to 30 days)').setRequired(true).setMinValue(1).setMaxValue(43200))
   .addIntegerOption(o => o.setName('winners').setDescription('Winner count (default 1)').setMinValue(1).setMaxValue(20))
-  .addRoleOption(o => o.setName('required-role').setDescription('Role required when entering (optional)')));
+  .addRoleOption(o => o.setName('required-role').setDescription('Role required when entering and at draw time'))
+  .addRoleOption(o => o.setName('bonus-role').setDescription('Role with increased entry weight at draw time'))
+  .addIntegerOption(o => o.setName('bonus-weight').setDescription('Total entry weight for bonus role (default 2)').setMinValue(2).setMaxValue(100)));
 sub(giveaway, 'wizard', 'Create a giveaway with a form (Manage Server)', s => s
-  .addRoleOption(o => o.setName('required-role').setDescription('Role required when entering (optional)')));
+  .addRoleOption(o => o.setName('required-role').setDescription('Role required when entering and at draw time'))
+  .addRoleOption(o => o.setName('bonus-role').setDescription('Role with increased entry weight at draw time'))
+  .addIntegerOption(o => o.setName('bonus-weight').setDescription('Total entry weight for bonus role (default 2)').setMinValue(2).setMaxValue(100)));
 sub(giveaway, 'settings', 'View or change giveaway defaults (Manage Server)', s => s
   .addStringOption(o => o.setName('color').setDescription('Embed color: six-digit hex, or none').setMaxLength(7))
   .addStringOption(o => o.setName('label').setDescription('Entry button label').setMaxLength(80))
@@ -239,9 +244,9 @@ function giveawayContent(row, options = {}) {
   if (row.status === 'ended') status = `Ended · Draw ${row.round}\n${winners.length ? `Winners: ${winners.map(id => `<@${id}>`).join(', ')}` : 'No eligible entries.'}`;
   else if (row.status === 'cancelled') status = 'Cancelled · No winners selected.';
   else {
-    const timer = row.status === 'paused' ? `Paused · ${Math.ceil((options.remaining_ms || 0) / 60000)} minutes remaining` :
+    const timer = row.status === 'drawing' ? 'Checking current member eligibility. Entries are closed.' : row.status === 'paused' ? `Paused · ${Math.ceil((options.remaining_ms || 0) / 60000)} minutes remaining` :
       `Ends <t:${Math.ceil(row.ends_at / 1000)}:F> (<t:${Math.ceil(row.ends_at / 1000)}:R>)`;
-    status = `${timer}\nWinners: ${row.winner_count}\nOne entry per member.${options.required_role_id ? `\nRequired role when entering: <@&${options.required_role_id}>` : ''}`;
+    status = `${timer}\nWinners: ${row.winner_count}\nOne entry per member.${options.required_role_id ? `\nRequired role when entering: <@&${options.required_role_id}> (rechecked at draw)` : ''}${options.bonus ? `\nBonus role at draw: <@&${options.bonus.role_id}> · weight ${options.bonus.weight}; other eligible members: 1.` : ''}`;
   }
   return `Giveaway ${row.giveaway_id}\n**${clean(row.prize)}**\n${status}`;
 }
@@ -265,7 +270,7 @@ async function deliver(client, context, guild, id, now, edit) {
     if (!row) return false;
     if (row.displayed_version >= row.version) return true;
     if (row.delivery_at > now) return false;
-    const display = giveawayDisplay(row, { ...store.giveawayOptions(db, guild, id), ...store.giveawayStyle(db, guild, id) });
+    const display = giveawayDisplay(row, { ...store.giveawayOptions(db, guild, id), ...store.giveawayStyle(db, guild, id), bonus: store.giveawayWeight(db, guild, id) });
     if (edit) await edit(display);
     else {
       const channel = await client.channels.fetch(row.channel_id);
@@ -295,7 +300,7 @@ function canPost(i, context) {
 async function createGiveaway(i, context, settings, id = i.id) {
   const reply = await i.fetchReply();
   const result = mutate(i, context, 'giveaway:start', () => store.startGiveaway(context.db, i.guildId, id, i.channelId, reply.id,
-    settings.prize, settings.duration, settings.count, Date.now(), { requiredRole: settings.requiredRole }));
+    settings.prize, settings.duration, settings.count, Date.now(), { requiredRole: settings.requiredRole, bonusRole: settings.bonusRole, bonusWeight: settings.bonusWeight }));
   const row = store.giveaway(context.db, i.guildId, result.id);
   if (row.message_id !== reply.id) return `Giveaway already created: https://discord.com/channels/${i.guildId}/${row.channel_id}/${row.message_id}`;
   const sent = await deliver(i.client, context, i.guildId, result.id, Date.now(), data => i.editReply(data));
@@ -304,7 +309,9 @@ async function createGiveaway(i, context, settings, id = i.id) {
 async function openGiveawayForm(i, context) {
   staff(i); canPost(i, context);
   const requiredRole = i.options.getRole('required-role')?.id;
-  mutate(i, context, 'giveaway:wizard', () => ({ channel: i.channelId, requiredRole, expiresAt: Date.now() + 900000 }));
+  const bonusRole = i.options.getRole('bonus-role')?.id; const bonusWeight = i.options.getInteger('bonus-weight') ?? undefined;
+  input(bonusRole || bonusWeight === undefined, 'Choose a bonus role when setting a bonus weight.');
+  mutate(i, context, 'giveaway:wizard', () => ({ channel: i.channelId, requiredRole, bonusRole, bonusWeight, expiresAt: Date.now() + 900000 }));
   const modal = new ModalBuilder().setCustomId(`eng:giveaway:form:${i.id}`).setTitle('Create giveaway');
   for (const field of [
     ['prize', 'Prize', 200, null], ['minutes', 'Duration in minutes (1–43200)', 5, null], ['winners', 'Winners (1–20)', 2, '1']
@@ -337,14 +344,15 @@ async function submitGiveawayForm(i, context) {
     input(prize.length > 0 && prize.length <= 200, 'Use a prize description of 1–200 characters.');
     input(/^[1-9]\d{0,4}$/.test(minutes) && Number(minutes) <= 43200, 'Enter a whole duration from 1 to 43200 minutes.');
     input(/^[1-9]\d?$/.test(winners) && Number(winners) <= 20, 'Enter a whole winner count from 1 to 20.');
-    if (form.requiredRole) {
+    for (const roleId of [form.requiredRole, form.bonusRole].filter(Boolean)) {
       let role;
-      try { role = await i.guild.roles.fetch(form.requiredRole); }
+      try { role = await i.guild.roles.fetch(roleId); }
       catch (error) { if (error.code !== 10011) throw error; }
-      input(role, 'The required role no longer exists. Run /giveaway wizard again.');
+      input(role, 'The selected role no longer exists. Run /giveaway wizard again.');
     }
     await i.deferReply({ allowedMentions: { parse: [] } });
-    const content = await createGiveaway(i, context, { prize, duration: Number(minutes) * 60, count: Number(winners), requiredRole: form.requiredRole }, id);
+    const content = await createGiveaway(i, context, { prize, duration: Number(minutes) * 60, count: Number(winners),
+      requiredRole: form.requiredRole, bonusRole: form.bonusRole, bonusWeight: form.bonusWeight }, id);
     if (content !== null) await i.editReply(text(content));
   } catch (error) {
     if (!(error instanceof store.InputError)) throw error;
@@ -356,7 +364,8 @@ async function submitGiveawayForm(i, context) {
 async function giveawayCommand(i, context) {
   const action = i.options.getSubcommand(); const db = context.db; const guild = i.guildId;
   if (action === 'start') return createGiveaway(i, context, { prize: i.options.getString('prize', true),
-    duration: i.options.getInteger('minutes', true) * 60, count: i.options.getInteger('winners') ?? 1, requiredRole: i.options.getRole('required-role')?.id });
+    duration: i.options.getInteger('minutes', true) * 60, count: i.options.getInteger('winners') ?? 1, requiredRole: i.options.getRole('required-role')?.id,
+    bonusRole: i.options.getRole('bonus-role')?.id, bonusWeight: i.options.getInteger('bonus-weight') ?? undefined });
   if (action === 'settings') {
     staff(i);
     const changes = {};
@@ -376,7 +385,8 @@ async function giveawayCommand(i, context) {
   const id = row.giveaway_id;
   if (action === 'info') {
     const entered = db.prepare('SELECT 1 FROM engagement_entries WHERE guild_id=? AND giveaway_id=? AND user_id=?').get(guild, id, i.user.id);
-    return `${giveawayContent(row, store.giveawayOptions(db, guild, id))}\nEntries: ${number(store.giveawayEntries(db, guild, id))}\nYour entry: ${entered ? 'saved' : 'none'}\nhttps://discord.com/channels/${guild}/${row.channel_id}/${row.message_id}`;
+    const job = giveawayDraws.job(db, guild, id);
+    return `${giveawayContent(row, { ...store.giveawayOptions(db, guild, id), bonus: store.giveawayWeight(db, guild, id) })}\nEntries: ${number(store.giveawayEntries(db, guild, id))}\nYour entry: ${entered ? 'saved' : 'none'}${job ? `\nEligibility check pending${job.next_at ? ` · Retry <t:${Math.ceil(job.next_at / 1000)}:R>` : ''}.` : ''}\nhttps://discord.com/channels/${guild}/${row.channel_id}/${row.message_id}`;
   }
   if (action === 'enter') {
     input(!i.user.bot, 'Bots cannot enter giveaways.');
@@ -402,9 +412,34 @@ async function giveawayCommand(i, context) {
     return `Giveaway ${clean(id)} ${action === 'edit' ? 'updated' : action === 'cancel' ? 'cancelled' : action === 'pause' ? 'paused' : 'resumed'}.${sent ? '' : '\nAnnouncement update pending.'}`;
   }
   input(action === 'end' || action === 'reroll', 'Unknown giveaway action.');
-  const result = mutate(i, context, `giveaway:${action}`, () => store.draw(db, guild, id, action === 'reroll', Date.now()));
+  return runGiveawayDraw(i, context, id, action);
+}
+async function runGiveawayDraw(i, context, id, action) {
+  const db = context.db; const guild = i.guildId;
+  let result = mutate(i, context, `giveaway:${action}`, () => giveawayDraws.request(db, guild, id, action === 'reroll', i.id, Date.now()));
+  if (result.pending) {
+    await giveawayDraws.perform(i.client, context, guild, id, Date.now(), i.guild);
+    result = giveawayDraws.receipt(db, guild, i.id);
+  }
+  if (result.error) return `Giveaway ${clean(id)} · ${result.error}`;
   const sent = await deliver(i.client, context, guild, id, Date.now());
+  if (result.pending) return `Giveaway ${clean(id)} · Eligibility check pending. Entries are closed. The bot will retry automatically.${action === 'reroll' ? ' Previous winners are unchanged.' : ''}${sent ? '' : '\nAnnouncement update pending.'}`;
   return `Giveaway ${clean(id)} · Draw ${result.round}\n${result.winners.length ? `Winners: ${result.winners.map(user => `<@${user}>`).join(', ')}` : 'No eligible entries.'}${sent ? '' : '\nAnnouncement update pending.'}`;
+}
+async function rerollMessage(i, context) {
+  input(i.deferred && i.guild?.id === i.guildId && guildAllowed(i.guild, context), 'Use this action in the configured server.');
+  input(!i.user.bot && typeof i.targetId === 'string', 'Choose a giveaway announcement.');
+  const row = context.db.prepare('SELECT giveaway_id FROM engagement_giveaways WHERE guild_id=? AND channel_id=? AND message_id=?')
+    .get(i.guildId, i.channelId, i.targetId);
+  input(row, 'This message is not a stored giveaway announcement in this channel.');
+  let actor;
+  try { actor = await i.guild.members.fetch({ user: i.user.id, force: true, cache: false }); }
+  catch (error) {
+    context.logger?.warn?.('Giveaway operator permission check failed', error);
+    input(false, 'Manage Server permission could not be verified. Try again.');
+  }
+  input(actor?.user?.id === i.user.id && actor.user.bot === false && typeof actor.permissions?.has === 'function' && actor.permissions.has(P.ManageGuild), 'You need Manage Server permission.');
+  return text(await runGiveawayDraw(i, context, row.giveaway_id, 'reroll'));
 }
 async function giveawayEntryRoles(i, context, id) {
   if (!store.giveawayOptions(context.db, i.guildId, id).required_role_id) return [];
@@ -517,11 +552,12 @@ async function tick(client, context, nowMs = Date.now()) {
     const scope = configuredGuild ? ' AND guild_id=?' : '';
     const params = configuredGuild ? [nowMs, configuredGuild] : [nowMs];
     const due = db.prepare(`SELECT guild_id,giveaway_id FROM engagement_giveaways WHERE status='open' AND ends_at<=?${scope} ORDER BY ends_at LIMIT 25`).all(...params);
-    for (const row of due) store.transaction(db, () => store.draw(db, row.guild_id, row.giveaway_id, false, nowMs));
+    for (const row of due) store.transaction(db, () => giveawayDraws.request(db, row.guild_id, row.giveaway_id, false, `scheduled:${row.giveaway_id}:${nowMs}`, nowMs));
+    for (const row of giveawayDraws.pending(db, configuredGuild, nowMs)) await giveawayDraws.perform(client, context, row.guild_id, row.giveaway_id, nowMs);
     const pending = db.prepare(`SELECT guild_id,giveaway_id FROM engagement_giveaways WHERE displayed_version<version AND delivery_at<=?${scope} ORDER BY delivery_at,ends_at LIMIT 25`).all(...params);
     for (const row of pending) await deliver(client, context, row.guild_id, row.giveaway_id, nowMs);
   } finally { ticking.delete(db); }
 }
 
-module.exports = { commands, init: store.init, message, component, tick, ready, voiceStateUpdate,
+module.exports = { commands, init: store.init, message, component, tick, ready, voiceStateUpdate, rerollMessage,
   suspend: voiceXP.suspend, resume: voiceXP.resume };

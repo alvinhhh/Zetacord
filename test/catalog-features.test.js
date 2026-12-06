@@ -25,6 +25,10 @@ test('prefix help is a current category guide and alias details lead to a workin
   assert.ok(!first.fields.some((f) => f.value.length > 1024));
   const detail = help({ name: 'Guild' }, ctx, '!rem', { rem: 'ticket remove' }).embeds[0].toJSON();
   assert.ok(detail.fields.find((f) => f.name === 'Usage').value.includes('/ticket remove <user> <reason>'));
+  const capsule = help({ name: 'Guild' }, ctx, '!catch').embeds[0].toJSON();
+  assert.ok(capsule.fields.find(f => f.name === 'Usage').value.includes('/creature draw'));
+  const giveaway = help({ name: 'Guild' }, ctx, 'giveaway reroll').embeds[0].toJSON();
+  assert.match(giveaway.fields.find(f => f.name === 'Message menu').value, /Reroll giveaway/);
 });
 
 test('RSS and Atom produce article IDs, links and decoded titles', () => {
@@ -126,6 +130,57 @@ test('music accepts library names and provider links, then uses the active voice
   assert.equal(started, 1);
   p.voiceChannelId = 'somewhere-else';
   await assert.rejects(music.operate(caller, { db, config, musicManager }, 'skip', {}), /voice channel/);
+});
+
+test('library title searches and playback resolve without exposing library URLs', async () => {
+  const library = { 'Opening Theme': 'http://library:8080/opening.ogg' };
+  const context = { config: { integrations: { musicLibrary: library } } };
+  assert.deepEqual(music.queryFor('opening theme', library), { query: library['Opening Theme'] });
+  assert.deepEqual(music.queryFor('library:Opening Theme', library), { query: library['Opening Theme'] });
+  assert.deepEqual(music.queryFor('unlisted song', library), { query: 'unlisted song', source: 'scsearch' });
+  assert.equal(await music.operate({ guild: { id: 'g' } }, context, 'search', { query: 'opening' }), 'library:Opening Theme');
+});
+
+test('lyrics use private library notes or the current player in the listener’s voice channel', async () => {
+  const replies = [], queries = [];
+  let name = 'intro';
+  const interaction = {
+    guild: { id: 'g' }, member: { voice: { channelId: 'v' } },
+    options: { getSubcommandGroup: () => null, getSubcommand: () => 'lyrics', getString: () => name },
+    deferReply: async p => assert.equal(p.flags, 64),
+    editReply: async p => replies.push(p.files[0].attachment.toString()),
+  };
+  const player = { voiceChannelId: 'v', queue: { current: { info: { uri: 'library-url' } } },
+    async getCurrentLyrics() { queries.push(1); return { lines: [{ line: 'First fixture line' }, { line: 'Second' }] }; } };
+  const context = { config: { integrations: { musicLyrics: { intro: 'Test notes' }, musicLibrary: { intro: 'library-url' } } },
+    musicManager: { getPlayer: () => player } };
+  const run = () => music.commands[0].execute(interaction, context);
+  await run();
+  name = null;
+  await run();
+  assert.deepEqual(replies, ['Test notes', 'Test notes']);
+  assert.equal(queries.length, 0);
+  player.queue.current = { info: { uri: 'provider-url' } };
+  interaction.member.voice.channelId = 'other';
+  await assert.rejects(run(), /Join the voice channel/);
+  assert.equal(queries.length, 0);
+  interaction.member.voice.channelId = 'v';
+  await run();
+  assert.equal(replies.at(-1), 'First fixture line\nSecond');
+  player.getCurrentLyrics = async () => { player.queue.current = null; return { text: 'Old song' }; };
+  await assert.rejects(run(), /song changed/);
+});
+
+test('the classic lyrics shortcut keeps text out of the public channel', async () => {
+  const dms = [], posts = [];
+  const message = { content: '!lyrics intro', author: { send: async p => dms.push(p) }, channel: { send: async p => posts.push(p) } };
+  const context = { config: { client: { prefix: '!' }, integrations: { musicLyrics: { intro: 'Private fixture notes' } } } };
+  assert.equal(await music.message(message, context), true);
+  assert.equal(dms[0].files[0].attachment.toString(), 'Private fixture notes');
+  assert.ok(!JSON.stringify(posts).includes('fixture notes'));
+  message.author.send = async () => { throw Error('DMs closed'); };
+  await music.message(message, context);
+  assert.match(posts.at(-1).content, /music lyrics/);
 });
 
 test('rank cards encode real PNGs and keep unenrolled members out of lookups', async (t) => {
@@ -336,9 +391,10 @@ test('game shortcuts use the configured prefix and the same arcade inventory and
 
 test('collection daily gems, favorites and hourly roll upgrades use server-local state', async (t) => {
   const db = database(t, cards);
+  let sequence = 0;
   const call = async (g, sub, strings = {}) => {
     const i = {
-      guildId: g,
+      id: String(++sequence), channelId: 'c', guildId: g,
       user: { id: 'p' },
       options: { getSubcommand: () => sub, getString: (n) => strings[n] ?? null, getInteger: () => 1 },
       reply: (p) => p,
@@ -355,6 +411,21 @@ test('collection daily gems, favorites and hourly roll upgrades use server-local
   assert.equal(db.prepare("SELECT extra_rolls FROM card_upgrades WHERE guild='g'").get().extra_rolls, 1);
   assert.equal(db.prepare("SELECT favorite FROM card_preferences WHERE guild='g'").get().favorite, 1);
   assert.equal(db.prepare("SELECT gems FROM card_players WHERE guild='other'").get().gems, 5);
+});
+
+test('redelivered collection rolls preserve the card and remaining allowance', async (t) => {
+  const db = database(t, cards);
+  const replies = [];
+  const i = { id: 'roll-message', guildId: 'g', channelId: 'c', user: { id: 'member' }, channel: { isThread: () => false },
+    memberPermissions: { has: () => true },
+    options: { getSubcommand: () => 'roll', getString: () => null },
+    reply: payload => replies.push(payload.embeds[0].toJSON()) };
+  await cards.commands[0].execute(i, { db, config });
+  await cards.commands[0].execute(i, { db, config });
+  assert.deepEqual(replies[0], replies[1]);
+  assert.equal(db.prepare('SELECT rolls FROM card_players').get().rolls, 1);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM card_offers').get().n, 1);
+  await assert.rejects(cards.commands[0].execute({ ...i, user: { id: 'other' } }, { db, config }), /already been used/);
 });
 
 test('saved music playlists keep the owner and guild scope and validate links before storage', async (t) => {

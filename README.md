@@ -52,14 +52,14 @@ Tic-tac-toe and trivia keep the current turn in the Discord message, so restarti
 
 ## Expanded commands
 
-Open `!help` for a public category menu, `!help music` for usage, or `/help` for a private guide. The menu reads the registered command catalog. Selecting a category shows its commands privately. In channels, try `!starter` and `!fish` for the arcade, or `!wa` and `!wg` to roll an anime or game character.
+Open `!help` for a public category menu, `!help music` for usage, or `/help` for a private guide. The menu reads the registered command catalog. Selecting a category shows its commands privately. In channels, try `!starter` and `!fish` for the arcade, `!wa` and `!wg` to roll an anime or game character, or `!catch` for a creature capsule.
 
 | Start here | Commands |
 | --- | --- |
 | Server automation | `/automod`, `/escalation`, `/workflow`, `/managedembed`, `/timedpost`, `/customcommand`, `/macro`, `/autoresponder`, `/tag` |
 | Community tools | `/reminder`, `/highlight`, `/afk`, `/form`, `/servertools`, `/rolemenu`, `/servermanage` |
-| Levels, coins and giveaways | `/xp enroll`, `/rankcard show`, `/economy`, `/points`, `/giveaway`, `/birthday`, `/reputation` |
-| Arcade and character collecting | `/arcade start` supplies equipment for fishing, farming and expeditions. `/collection roll` opens a public character claim. Members can sell arcade inventory through `/market`, trade characters, maintain wishlists, buy roll upgrades and challenge another collector with `/arena`. |
+| Levels, coins and giveaways | `/xp enroll`, `/rankcard show`, `/economy`, `/points`, `/giveaway`, `/birthday`, `/reputation`. Staff can reroll from a giveaway message’s Apps menu. |
+| Arcade and character collecting | `/arcade start` supplies equipment for fishing, farming and expeditions. `/collection roll` opens a public character claim. Members can work shifts toward prestige, sell inventory through `/market`, trade characters and challenge another collector with `/arena`. `/creature` offers capsules and evolution. |
 | Music and social alerts | `/music play`, `!play`, `/music playlist`, `/feed add` |
 | Personalization and integrations | `/appearance`, `/creative`, `/membership`, optional Discord-authenticated operator dashboard |
 

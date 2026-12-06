@@ -1,4 +1,5 @@
 const { randomInt } = require('node:crypto');
+const { sample: sampleGiveaway } = require('./giveaway-sampling');
 
 const MAX = 1_000_000_000;
 const DAY = 86_400_000;
@@ -78,8 +79,19 @@ function init(db) {
       button_label TEXT NOT NULL DEFAULT 'Enter giveaway', button_emoji TEXT,
       PRIMARY KEY(guild_id, giveaway_id)
     ) STRICT;
+    CREATE TABLE IF NOT EXISTS engagement_giveaway_weights (
+      guild_id TEXT NOT NULL, giveaway_id TEXT NOT NULL, role_id TEXT NOT NULL,
+      weight INTEGER NOT NULL CHECK(weight BETWEEN 2 AND 100), PRIMARY KEY(guild_id,giveaway_id)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS engagement_giveaway_draw_jobs (
+      guild_id TEXT NOT NULL, giveaway_id TEXT NOT NULL, kind TEXT NOT NULL,
+      expected_round INTEGER NOT NULL, request_id TEXT NOT NULL,
+      next_at INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(guild_id,giveaway_id)
+    ) STRICT;
     CREATE INDEX IF NOT EXISTS engagement_due ON engagement_giveaways(status, ends_at);
     CREATE INDEX IF NOT EXISTS engagement_delivery ON engagement_giveaways(delivery_at);
+    CREATE INDEX IF NOT EXISTS engagement_draw_due ON engagement_giveaway_draw_jobs(next_at);
     CREATE INDEX IF NOT EXISTS engagement_xp_rank ON engagement_members(guild_id, opted_in, xp DESC, user_id);
     CREATE INDEX IF NOT EXISTS engagement_points_rank ON engagement_members(guild_id, points DESC, user_id);
     CREATE INDEX IF NOT EXISTS engagement_coins_rank ON engagement_members(guild_id, coins DESC, user_id);
@@ -283,6 +295,9 @@ function giveawayOptions(db, guild, id) {
   return db.prepare('SELECT required_role_id,remaining_ms FROM engagement_giveaway_options WHERE guild_id=? AND giveaway_id=?').get(guild, id) ||
     { required_role_id: null, remaining_ms: null };
 }
+function giveawayWeight(db, guild, id) {
+  return db.prepare('SELECT role_id,weight FROM engagement_giveaway_weights WHERE guild_id=? AND giveaway_id=?').get(guild, id) || null;
+}
 const defaultGiveawayStyle = () => ({ color: null, button_label: 'Enter giveaway', button_emoji: null });
 function giveawaySettings(db, guild) {
   const row = db.prepare('SELECT color,button_label,button_emoji FROM engagement_giveaway_settings WHERE guild_id=?').get(guild);
@@ -335,7 +350,7 @@ function giveawayEntries(db, guild, id) {
 }
 function listGiveaways(db, guild, status = 'active', page = 1) {
   requireValue(['active', 'all', 'ended', 'cancelled'].includes(status) && integer(page, 1, 10000), 'Invalid giveaway list filter or page.');
-  const filter = status === 'active' ? "AND status IN ('open','paused')" : status === 'all' ? '' : 'AND status=?';
+  const filter = status === 'active' ? "AND status IN ('open','paused','drawing')" : status === 'all' ? '' : 'AND status=?';
   const params = status === 'ended' || status === 'cancelled' ? [guild, status] : [guild];
   const total = db.prepare(`SELECT COUNT(*) AS n FROM engagement_giveaways WHERE guild_id=? ${filter}`).get(...params).n;
   const rows = db.prepare(`SELECT * FROM engagement_giveaways WHERE guild_id=? ${filter} ORDER BY ends_at DESC,giveaway_id DESC LIMIT 10 OFFSET ?`)
@@ -345,9 +360,12 @@ function listGiveaways(db, guild, status = 'active', page = 1) {
 function startGiveaway(db, guild, id, channel, message, prize, duration, count, now, options = {}) {
   requireValue(typeof prize === 'string' && prize.trim().length > 0 && prize.length <= 200 && integer(duration, 60, 2592000) && integer(count, 1, 20), 'Invalid giveaway settings.');
   requireValue(options.requiredRole == null || /^\d{1,24}$/.test(options.requiredRole), 'Invalid required role.');
+  requireValue(options.bonusRole == null || /^\d{1,24}$/.test(options.bonusRole), 'Invalid bonus role.');
+  requireValue(options.bonusRole ? (options.bonusWeight === undefined || integer(options.bonusWeight, 2, 100)) : options.bonusWeight === undefined,
+    'Choose a bonus role and a whole total entry weight from 2 to 100.');
   const existing = giveaway(db, guild, id);
   if (existing) return { id };
-  const active = db.prepare("SELECT COUNT(*) AS n FROM engagement_giveaways WHERE guild_id=? AND status IN ('open','paused')").get(guild).n;
+  const active = db.prepare("SELECT COUNT(*) AS n FROM engagement_giveaways WHERE guild_id=? AND status IN ('open','paused','drawing')").get(guild).n;
   requireValue(active < 20, 'A server can have at most 20 open or paused giveaways.');
   db.prepare(`INSERT INTO engagement_giveaways(guild_id,giveaway_id,channel_id,message_id,prize,ends_at,winner_count)
     VALUES (?,?,?,?,?,?,?)`).run(guild, id, channel, message, prize.trim(), now + duration * 1000, count);
@@ -355,6 +373,7 @@ function startGiveaway(db, guild, id, channel, message, prize, duration, count, 
     .run(guild, id, options.requiredRole);
   const style = giveawaySettings(db, guild);
   db.prepare('INSERT INTO engagement_giveaway_styles VALUES (?,?,?,?,?)').run(guild, id, style.color, style.button_label, style.button_emoji);
+  if (options.bonusRole) db.prepare('INSERT INTO engagement_giveaway_weights VALUES (?,?,?,?)').run(guild, id, options.bonusRole, options.bonusWeight ?? 2);
   return { id };
 }
 function enter(db, guild, id, user, now, roles = []) {
@@ -385,7 +404,7 @@ function updateGiveaway(db, guild, id, action, now, changes = {}) {
   requireValue(['pause', 'resume', 'cancel', 'edit'].includes(action), 'Invalid giveaway action.');
   if ((action === 'pause' && row.status === 'paused') || (action === 'resume' && row.status === 'open') ||
       (action === 'cancel' && row.status === 'cancelled')) return { id, status: row.status };
-  requireValue(row.status === 'open' || row.status === 'paused', 'This giveaway has already ended or been cancelled.');
+  requireValue(row.status === 'open' || row.status === 'paused' || (action === 'cancel' && row.status === 'drawing'), 'This giveaway has already ended or been cancelled.');
   requireValue(action === 'cancel' || row.status === 'paused' || now < row.ends_at, 'This giveaway has reached its deadline.');
   let status = row.status; let endsAt = row.ends_at;
   let remaining = giveawayOptions(db, guild, id).remaining_ms;
@@ -409,23 +428,27 @@ function updateGiveaway(db, guild, id, action, now, changes = {}) {
     ON CONFLICT(guild_id,giveaway_id) DO UPDATE SET remaining_ms=excluded.remaining_ms`).run(guild, id, remaining);
   db.prepare(`UPDATE engagement_giveaways SET status=?,ends_at=?,prize=?,winner_count=?,version=version+1,delivery_at=0,delivery_attempts=0
     WHERE guild_id=? AND giveaway_id=?`).run(status, endsAt, changes.prize?.trim() ?? row.prize, changes.count ?? row.winner_count, guild, id);
+  if (action === 'cancel') {
+    const job = db.prepare('SELECT request_id FROM engagement_giveaway_draw_jobs WHERE guild_id=? AND giveaway_id=?').get(guild, id);
+    if (job) db.prepare(`UPDATE engagement_receipts SET result=? WHERE guild_id=? AND action IN ('giveaway:end','giveaway:reroll') AND json_extract(result,'$.jobId')=?`)
+      .run(JSON.stringify({ id, error: 'This giveaway was cancelled.' }), guild, job.request_id);
+    db.prepare('DELETE FROM engagement_giveaway_draw_jobs WHERE guild_id=? AND giveaway_id=?').run(guild, id);
+  }
   return { id, status };
 }
-function draw(db, guild, id, reroll, now) {
+function draw(db, guild, id, reroll, now, verifiedWeights) {
   const row = giveaway(db, guild, id);
   requireValue(row, 'Giveaway not found in this server.');
   if (!reroll && row.status === 'ended') return { id, winners: JSON.parse(row.winners), round: row.round };
   requireValue(row.status !== 'cancelled', 'This giveaway was cancelled.');
   requireValue(!reroll || row.status === 'ended', 'End the giveaway before rerolling.');
   const previous = new Set(JSON.parse(row.history));
+  requireValue(verifiedWeights === undefined || (verifiedWeights instanceof Map && [...verifiedWeights.values()].every(weight => integer(weight, 1, 100))), 'Invalid verified giveaway weights.');
   const eligible = db.prepare('SELECT user_id FROM engagement_entries WHERE guild_id=? AND giveaway_id=? ORDER BY user_id LIMIT 10000').all(guild, id)
-    .map(entry => entry.user_id).filter(user => !previous.has(user));
+    .map(entry => entry.user_id).filter(user => !previous.has(user) && (verifiedWeights === undefined || verifiedWeights.has(user)))
+    .map(user => ({ user, weight: verifiedWeights?.get(user) ?? 1 }));
   requireValue(!reroll || eligible.length > 0, 'There are no entrants who have not already won.');
-  const winners = [];
-  while (winners.length < row.winner_count && eligible.length) {
-    const index = randomInt(eligible.length);
-    winners.push(eligible[index]); eligible[index] = eligible[eligible.length - 1]; eligible.pop();
-  }
+  const winners = sampleGiveaway(eligible, row.winner_count);
   const round = row.round + 1;
   db.prepare(`UPDATE engagement_giveaways SET status='ended',ends_at=MIN(ends_at,?),round=?,winners=?,history=?,
     version=version+1,delivery_at=0,delivery_attempts=0 WHERE guild_id=? AND giveaway_id=?`)
@@ -435,5 +458,5 @@ function draw(db, guild, id, reroll, now) {
 
 module.exports = { MAX, DAY, InputError, requireValue, init, transaction, once, level, settings, configureXP, member,
   optIn, earnXP, xpRules, configureXPRule, xpPolicy, adjustXP, voiceSettings, configureVoiceXP, rank, leaders, rewards, reward, adjustPoints, claim, pay, shop, stock, removeItem, buy, inventory,
-  giveaway, giveawayOptions, giveawaySettings, giveawayStyle, configureGiveaways, findGiveaway, giveawayEntries, listGiveaways,
+  giveaway, giveawayOptions, giveawayWeight, giveawaySettings, giveawayStyle, configureGiveaways, findGiveaway, giveawayEntries, listGiveaways,
   startGiveaway, enter, leaveGiveaway, updateGiveaway, draw };

@@ -1,4 +1,5 @@
 const shortcuts = {
+  catch: ['creature', 'draw'],
   wa: ['collection', 'roll', 'pool', 'anime'],
   wg: ['collection', 'roll', 'pool', 'game'],
   fish: ['arcade', 'fish', 'location'],

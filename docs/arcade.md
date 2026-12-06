@@ -1,6 +1,7 @@
 # Arcade
 
-`/arcade` provides original fishing, farming, pets, and short branching adventures.
+`/arcade` provides original fishing, farming, pets, short branching adventures,
+and careers with voluntary prestige.
 All commands reply privately. Progress belongs to a member in one server. Coins
 are the existing server economy balance; arcade XP is separate from chat XP.
 There are no entry fees, bets, paid boosts, cash rewards, licensed art, or external
@@ -32,6 +33,10 @@ guide, or achievements does not create a player or grant supplies.
 | `train` | Consume one pet food to train a healthy pet. |
 | `adventure [choice]` | Start a journey, show the active scene, or make a scene choice. |
 | `achievements` | Show seven achievement conditions and one-time coin awards. |
+| `jobs` | Show three careers, current career progress, shift pay, cooldown, and prestige rules. |
+| `job career` | Choose courier, keeper, or gardener; switching retains progress and cooldown. |
+| `shift` | Complete one career shift per 30 minutes for server coins and up to 10 arcade XP. |
+| `prestige [confirm]` | Review optional career prestige, then confirm with its five-minute token. |
 
 Example: start, fish, sell `minnow`, plant `turnip` in plot `1`, harvest after ten
 minutes, sell `turnip`, then save for a pet. Fish and crops can instead feed the
@@ -137,15 +142,79 @@ or achievement would exceed a limit, the entire action rolls back. Spend coins
 or sell/use items as appropriate, then retry; no catches, crops, pet food,
 adventure progress, or receipts are partially consumed.
 
+## Careers, advancement, and voluntary prestige
+
+`/arcade jobs` lists the Reedway courier (`courier`), Lantern keeper (`keeper`),
+and Canal gardener (`gardener`). These are cosmetic choices with original shift
+reports and identical rewards. Select one with `/arcade job career:...`. A first
+career selection initializes the existing arcade starter kit once, just like
+other successful game actions. The jobs read does not create a player, supplies,
+coins, or a receipt. Switching careers preserves cycle progress, lifetime shifts,
+prestige and the shared career-shift cooldown; it cannot create another kit or
+bypass a cooldown.
+
+`/arcade shift` is immediately available after choosing a first career. Later
+shifts require 30 minutes since the previous successful shift, inclusive of the
+exact expiry timestamp. Shifts credit the existing server wallet and grant up
+to 10 arcade XP, respecting the existing XP cap. Career advancement is based on
+completed shifts in the current prestige cycle, independently of arcade levels
+and chat XP. A promotion affects the following shift's reward.
+
+| Career rank | Required cycle shifts | Base coins per shift |
+| --- | --- | --- |
+| Trainee | 0 | 30 |
+| Practiced | 5 | 35 |
+| Specialist | 12 | 40 |
+| Lead | 20 | 45 |
+| Master | 25 | 50 |
+
+Each prestige adds two permanent career-shift coins. Shift pay is
+`min(60, base rank coins + 2 × prestige)`. Prestige caps at five, so the largest
+shift payout is 60 coins. Existing arcade achievement awards can add their
+separate one-time reward when a shift reaches a condition. Cycle shifts stop at
+25 until prestige; lifetime shifts continue up to the existing progression cap
+of 1,000,000,000. Work can continue indefinitely at Master within that cap without
+prestiging.
+
+`/economy work` remains unchanged, with its original reward and one-hour cooldown.
+Career shifts use a separate 30-minute cooldown and the same server coin wallet.
+They do not change `work_at`, daily claims, shop prices, purchased items, or chat
+XP settings.
+
+Prestige is optional and requires 25 cycle shifts. `/arcade prestige` first
+shows the exact effects and gives an opaque confirmation token that expires in
+five minutes. It changes no career progress, coins, XP, or items. Confirm with
+`/arcade prestige confirm:<token>` in the same channel before expiry. The token
+is bound to the server, member, channel and exact career-state version. A newer
+preview replaces it; a subsequent shift, career change, or prestige invalidates
+it. Replaying a successful confirmation with its original interaction ID returns
+the original receipt, while a fresh invocation cannot reuse the consumed token.
+
+Confirmation increments prestige by one, resets only current-cycle shifts to
+zero, and returns career rank to Trainee. It retains the selected career,
+lifetime shifts, existing shift cooldown, coin balance, arcade/chat XP, rods,
+items, pets, planted crops, active adventures, achievements, discoveries, server
+shop inventory and Discord roles. It has no coin fee and grants no immediate
+coin reward. The benefit is the permanent +2 coins on each future career shift.
+The preview explicitly shows the temporary pay reduction from losing Master
+rank: the first prestige changes next-shift pay from 50 to 32 coins while rank
+is rebuilt, eventually reaching 52 at Master. Five prestiges permit a 60-coin
+Master payout. The shift cooldown is preserved through prestige, preventing an
+immediate extra reward.
+
+All career mutations and confirmation previews use the existing
+`engagement.once` transaction/receipt mechanism. Receipts bind normalized career,
+action, actor, guild, and confirmation channel/token to the Discord interaction
+ID. Exact replays do not issue a second kit, shift reward, XP gain, promotion or
+prestige. Failed reward or achievement credits at the wallet cap roll back the
+whole shift, including XP, progress, cooldown and receipt, allowing retry after
+spending coins. Confirmation and progress persist across restart; viewing jobs
+never advances clocks or progress. All careers command replies are private,
+bounded, and suppress mentions.
+
 ## Integration and verification
 
-Load `src/arcade.js`, call `init(context.db)` during database initialization,
-include its `commands` in slash-command registration and dispatch, and pass the
-normal context with `db` to `execute(interaction, context)`. `init` also ensures
-the existing engagement tables exist. There are no component handlers or tick
-hooks: persisted times resolve lazily without background jobs or Discord API
-calls inside transactions. This module alone does not change the entrypoint or
-registration script.
+The arcade and economy use the same server wallet. Plot growth, pet care and expeditions use saved timestamps, so their clocks survive restarts.
 
 Every state change runs inside `engagement.once`/`BEGIN IMMEDIATE`, including coin
 changes, rewards, inventory, cooldowns, adventure state, and receipt creation.
@@ -157,13 +226,16 @@ plot ownership, inventory quantities, and one-time grants. Failed operations
 leave no receipt, allowing retry after resolving a full balance or inventory.
 Time comes from the server clock, never a slash-command argument.
 
-Run `node --test test/arcade.test.js` for 28 tests covering starter grants,
+Run `node --test test/arcade.test.js test/careers.test.js` for focused coverage of
+starter grants,
 receipt replays and changed payloads, forged options and prototype names,
 cooldown and grow-time boundaries, all fish tables and rod requirements,
 shared-economy purchases and sales, rollback on inventory/coin limits,
 multi-plot harvest rollback, pet food/decay/training, pet bonuses, both success
 and failure adventure branches, expiry and restart recovery, achievements,
-guild/member separation, and private bounded Discord replies. These are local
+guild/member separation, private bounded Discord replies, career advancement,
+prestige confirmation scopes/expiry, unchanged unrelated state, shift and reward
+caps, persistence, replay, and the public legacy `/economy work` route. These are local
 SQLite and mocked-interaction tests. Live Discord registration, permissions,
 delivery, and production database migration need host integration verification.
 

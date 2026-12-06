@@ -19,6 +19,8 @@ function init(db) {
     CREATE TABLE IF NOT EXISTS card_wishes (guild TEXT,user TEXT,card TEXT,PRIMARY KEY(guild,user,card));
     CREATE TABLE IF NOT EXISTS card_players (guild TEXT,user TEXT,rolls INTEGER DEFAULT 0,reset INTEGER DEFAULT 0,claim_at INTEGER DEFAULT 0,gems INTEGER DEFAULT 0,PRIMARY KEY(guild,user));
     CREATE TABLE IF NOT EXISTS card_upgrades (guild TEXT,user TEXT,extra_rolls INTEGER DEFAULT 0,PRIMARY KEY(guild,user));
+    CREATE TABLE IF NOT EXISTS card_command_receipts (guild TEXT,interaction TEXT,user TEXT,channel TEXT,action TEXT,reply TEXT,created INTEGER,PRIMARY KEY(guild,interaction));
+    CREATE INDEX IF NOT EXISTS card_receipt_age ON card_command_receipts(created);
     CREATE TABLE IF NOT EXISTS card_offers (id TEXT PRIMARY KEY,guild TEXT,channel TEXT,user TEXT,kind TEXT,card TEXT,wanted TEXT,recipient TEXT,expires INTEGER)`);
   const add = db.prepare("INSERT INTO cards VALUES('',?,?,?,?) ON CONFLICT DO NOTHING");
   for (const card of builtin) add.run(...card);
@@ -173,16 +175,15 @@ function roll(i, c, now) {
     .setDescription(picked.series)
     .addFields({ name: 'Collection', value: owned ? `<@${owned}>` : 'Available to claim' })
     .setFooter({ text: `${picked.id} · ${limit - 1 - rolls} rolls left` });
-  const files = withArtwork(db, g, picked.id, embed);
   if (owned === u) {
     custom.duplicate(db, g, u, picked.id);
     embed.addFields({ name: 'Duplicate', value: 'You earned one character key and one gem.' });
   }
-  if (owned) return { embeds: [embed], files };
+  if (owned) return { embeds: [embed], artworkCard: picked.id };
   offer(db, i, 'claim', picked.id, null, null, now + 120000);
   return {
     embeds: [embed],
-    files,
+    artworkCard: picked.id,
     components: [new ActionRowBuilder().addComponents(button('collect:claim:' + i.id, 'Claim'))],
   };
 }
@@ -324,6 +325,30 @@ function withArtwork(db, g, id, embed) {
   embed.setImage('attachment://' + name);
   return [{ attachment: Buffer.from(row.image), name }];
 }
+const mutations = new Set(['roll', 'trade', 'add', 'release', 'wish', 'note', 'favorite', 'daily', 'upgrade', 'series']);
+function commandReply(i, c) {
+  const { db } = c;
+  const action = i.options.getSubcommand();
+  const result = atomic(db, () => {
+    if (!mutations.has(action) || (action === 'series' && !i.options.getString('name'))) return respond(i, c);
+    const stored = db.prepare('SELECT * FROM card_command_receipts WHERE guild=? AND interaction=?').get(i.guildId, i.id);
+    if (stored) {
+      if (stored.user !== i.user.id || stored.channel !== i.channelId || stored.action !== action)
+        fail('This command ID has already been used.');
+      return JSON.parse(stored.reply);
+    }
+    const reply = JSON.stringify(respond(i, c));
+    db.prepare('INSERT INTO card_command_receipts VALUES(?,?,?,?,?,?,?)')
+      .run(i.guildId, i.id, i.user.id, i.channelId, action, reply, Date.now());
+    return JSON.parse(reply);
+  });
+  if (!result.artworkCard) return result;
+  const { artworkCard, ...reply } = result;
+  const embed = new EmbedBuilder(reply.embeds[0]);
+  reply.files = withArtwork(db, i.guildId, artworkCard, embed);
+  reply.embeds = [embed];
+  return reply;
+}
 async function artwork(i, c) {
   if (!i.memberPermissions.has(P.ManageGuild)) fail('Manage Server is required.');
   const id = i.options.getString('id', true).toLowerCase(),
@@ -359,12 +384,13 @@ module.exports = {
       data: options,
       async execute(i, c) {
         if (i.options.getSubcommand() === 'artwork') return artwork(i, c);
-        const result = atomic(c.db, () => respond(i, c));
+        const result = commandReply(i, c);
         await i.reply(result);
       },
     },
   ],
   tick(client, c, now) {
     c.db.prepare('DELETE FROM card_offers WHERE expires<=?').run(now);
+    c.db.prepare('DELETE FROM card_command_receipts WHERE created<?').run(now - 86400000);
   },
 };

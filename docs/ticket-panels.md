@@ -21,11 +21,9 @@ Tickets use a numeric owner topic and explicit private overwrites for the member
 
 If the initial ticket message fails, the private channel stays tracked and counts toward the limit; staff can still manage and close it. If saving the routing record fails, the bot attempts to remove the empty channel before posting answers. Manual channel deletion stops that channel from counting toward limits. Disabling or updating a panel does not change existing ticket permissions or its original support-role routing.
 
-## Integration
+## Storage and ticket controls
 
-Register the `ticket-panels` feature alongside `tickets`. Call `ticket-panels.init(context.db)` during startup, add its `commands` to registration/dispatch and pass component interactions to its `component(interaction, context)`. Context supplies the shared `node:sqlite` `DatabaseSync`, `client` and the existing configuration. No configuration-file additions or new dependencies are needed. There are no in-memory collectors or background tasks.
-
-Keep the `tickets` feature available for existing tracked channels even if panel creation is later disabled. Its original close buttons, reason modal, transcript export, add/remove, rename and administrator-only staff lock are reused. Routed channels remain recognized through `ticket_panel_channels`, including after the panel is removed; staff lock uses the support role saved when that channel was created. Retain these records until the corresponding channels are closed. Changing a topic away from its numeric tracked owner prevents management through these controls until it is restored.
+Both original and custom panels use the same ticket controls for adding members, renaming, staff locks, closing and transcript export. Routed channels remain recognized through `ticket_panel_channels`, including after the panel is removed; staff lock uses the support role saved when that channel was created. Retain these records until the corresponding channels are closed. Changing a topic away from its numeric tracked owner prevents management through these controls until it is restored.
 
 The `ticket_panels`, `ticket_panel_posts`, `ticket_panel_forms` and `ticket_panel_channels` tables are scoped to the configured guild. Pending forms store only routing identifiers and expiry, never answers. At most 500 pending forms and 1000 saved publication records are accepted. Expired forms are pruned on panel interactions; removing unused panels frees their publication records.
 

@@ -112,6 +112,8 @@ function help(guild, context, query = '', aliases = {}, sectionOnly = false) {
     });
   if (subcommands.length)
     embed.addFields({ name: 'Subcommands', value: format(subcommands.map((o) => o.name)) });
+  if (root === 'giveaway' && (!path.length || path[0] === 'reroll'))
+    embed.addFields({ name: 'Message menu', value: 'Open **Apps → Reroll giveaway** on the giveaway announcement.' });
   if (data.default_member_permissions)
     embed.addFields({
       name: 'Default permissions',

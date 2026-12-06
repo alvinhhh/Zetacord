@@ -1,6 +1,6 @@
 # Slash commands
 
-87 top-level commands with 293 callable command paths. Angle brackets indicate required arguments. Square brackets indicate optional arguments. The Discord command picker shows available values.
+88 top-level commands with 304 callable command paths. Angle brackets indicate required arguments. Square brackets indicate optional arguments. The Discord command picker shows available values.
 
 ## General
 
@@ -60,9 +60,10 @@
 | `/tag remove <name>` | Delete a saved response (Manage Server) |
 | `/tag set <name> <text> [channel] [roles] [cooldown-seconds]` | Create or replace a response (Manage Server) |
 | `/tag use <name> [args]` | Post a saved response |
-| `/timedpost list` | List rules and last failures |
-| `/timedpost remove <name>` | Remove a rule |
-| `/timedpost set <name> <channel> <interval-minutes> <text>` | Create or replace a rule |
+| `/timedpost calendar <name> <channel> <time> <timezone> <text> [weekdays]` | Create or replace a calendar post |
+| `/timedpost list` | List repeating posts and last failures |
+| `/timedpost remove <name>` | Remove a repeating post |
+| `/timedpost set <name> <channel> <interval-minutes> <text>` | Create or replace an interval post |
 | `/workflow enable <name> <enabled>` | Enable or disable a workflow |
 | `/workflow list` | List workflows and failures |
 | `/workflow remove <name>` | Remove a workflow |
@@ -103,8 +104,8 @@
 | `/giveaway reroll <id>` | Draw new winners from remaining entrants (Manage Server) |
 | `/giveaway resume <id>` | Resume a paused giveaway (Manage Server) |
 | `/giveaway settings [color] [label] [emoji] [reset]` | View or change giveaway defaults (Manage Server) |
-| `/giveaway start <prize> <minutes> [winners] [required-role]` | Post a timed giveaway (Manage Server) |
-| `/giveaway wizard [required-role]` | Create a giveaway with a form (Manage Server) |
+| `/giveaway start <prize> <minutes> [winners] [required-role] [bonus-role] [bonus-weight]` | Post a timed giveaway (Manage Server) |
+| `/giveaway wizard [required-role] [bonus-role] [bonus-weight]` | Create a giveaway with a form (Manage Server) |
 | `/membership plans` | View this server’s available Discord subscriptions |
 | `/membership sync` | Apply the role for an active subscription |
 | `/points adjust <member> <amount>` | Add or remove points (Manage Server) |
@@ -205,10 +206,14 @@
 | `/arcade guide` | Read commands and game rules |
 | `/arcade harvest` | Collect all ready crops |
 | `/arcade inventory` | View arcade items and sale values |
+| `/arcade job <career>` | Choose a career; keeps progress and shift cooldown |
+| `/arcade jobs` | View careers, advancement, and prestige rules |
 | `/arcade pet` | View pet needs, training, and bonuses |
 | `/arcade plant <crop> <plot>` | Plant a seed in an empty plot |
+| `/arcade prestige [confirm]` | Review optional career prestige, then explicitly confirm |
 | `/arcade profile` | View arcade progress and server coins |
 | `/arcade sell <item> [quantity]` | Sell catches, crops, or ruins fragments for server coins |
+| `/arcade shift` | Work a career shift; one every 30 minutes |
 | `/arcade shop` | View seeds, pet food, and equipment prices |
 | `/arcade start` | Collect starter equipment and supplies once |
 | `/arcade train` | Train with one pet food; 30 minute cooldown |
@@ -244,6 +249,11 @@
 | `/creative characters` | List server characters |
 | `/creative image <request>` | Generate an image with OpenAI |
 | `/creative remove <name>` | Remove a server character (Manage Server) |
+| `/creature collection` | View creature copies and essence |
+| `/creature draw` | Open a free creature capsule every 30 minutes |
+| `/creature evolve <species>` | Use two duplicate copies and two essence to evolve |
+| `/creature guide` | Read capsule odds and evolution recipes |
+| `/creature release <species> [count]` | Release duplicates for essence; retain your last copy |
 | `/daily [guess]` | Solve today’s word scramble |
 | `/market bid <listing> <amount>` | Bid server coins on an auction |
 | `/market buy <listing>` | Purchase a fixed-price listing |
@@ -269,7 +279,7 @@
 | `/music like` | Save or unsave the current track |
 | `/music liked` | List your saved tracks |
 | `/music loop <mode>` | Set repeat mode |
-| `/music lyrics <track>` | Read lyrics or notes supplied with a server library track |
+| `/music lyrics [track]` | Read lyrics for the playing track or a named library recording |
 | `/music move <number> <to>` | Move a queued track |
 | `/music now` | Show the current track |
 | `/music pause` | Pause playback |
@@ -306,8 +316,9 @@
 | `/reminder add <minutes> <text>` | Schedule a reminder by direct message |
 | `/reminder cancel <id>` | Cancel one of your reminders |
 | `/reminder list` | List your pending or failed reminders |
-| `/servertools counter remove <kind>` | Stop updating a counter; keep its channel |
-| `/servertools counter set <kind> <channel> [template] [notation] [role]` | Use an existing voice channel as a counter |
+| `/servertools counter list` | List configured counters and their channels |
+| `/servertools counter remove <kind> [slot]` | Stop updating a counter; keep its channel |
+| `/servertools counter set <kind> <channel> [template] [notation] [role] [source] [slot]` | Use an existing voice channel as a counter |
 | `/servertools forms create <name> <prompt> <channel>` | Create or update a form that sends responses to staff |
 | `/servertools forms remove <name>` | Remove a form and cancel undelivered responses |
 | `/servertools starboard off` | Disable starboard and remove tracked posts |
@@ -322,10 +333,10 @@
 | `/rank join <role>` | Join a rank |
 | `/rank leave <role>` | Leave a rank |
 | `/rank list` | List joinable ranks |
-| `/rolemenu create <name> <channel> <mode> <transport> [title]` | Create a menu |
+| `/rolemenu create <name> <channel> <mode> <transport> [title] [max-selections]` | Create a menu |
 | `/rolemenu list` | List configured menus |
 | `/rolemenu option <name> <role> [label] [emoji] [requires] [excludes] [joinable]` | Add or update an option |
-| `/rolemenu publish <name>` | Publish menu controls |
+| `/rolemenu publish <name> [max-selections]` | Publish menu controls |
 | `/rolemenu remove <name>` | Remove a menu |
 | `/rolemenu remove-option <name> <role>` | Remove an option |
 | `/servermanage activity <metric> [days] [format]` | Recorded daily activity totals |

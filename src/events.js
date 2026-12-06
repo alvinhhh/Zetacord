@@ -54,7 +54,8 @@ function logError(event, error) {
 
 async function handleInteraction(i, context) {
   const { commands, features, config } = context;
-  if (!i.isChatInputCommand() && !i.isMessageComponent() && !i.isModalSubmit()) return;
+  const messageAction = i.isMessageContextMenuCommand?.();
+  if (!messageAction && !i.isChatInputCommand() && !i.isMessageComponent() && !i.isModalSubmit()) return;
   try {
     if (!i.inCachedGuild() || i.guildId !== config.server.id) {
       return await i.reply({
@@ -62,8 +63,9 @@ async function handleInteraction(i, context) {
         flags: MessageFlags.Ephemeral,
       });
     }
-    if (i.isChatInputCommand()) {
-      const command = commands.get(i.commandName);
+    if (i.isChatInputCommand() || messageAction) {
+      const registry = messageAction ? context.messageActions : commands;
+      const command = registry?.get(i.commandName);
       if (command) return await command.execute(i, context);
     } else {
       for (const feature of features) {

@@ -1,6 +1,6 @@
 const { Client, GatewayIntentBits: Intent, Partials } = require('discord.js');
 const { loadConfig, requireSettings } = require('./src/config');
-const { commands, features } = require('./src/catalog');
+const { commands, features, messageActions } = require('./src/catalog');
 const { openState } = require('./src/state');
 const { attach } = require('./src/events');
 
@@ -39,7 +39,7 @@ function buildClient(config, stateFile) {
     allowedMentions: { parse: [], repliedUser: false },
   });
   client.state = openState(features, stateFile);
-  client.stopTimers = attach(client, { client, commands, features, config, db: client.state });
+  client.stopTimers = attach(client, { client, commands, features, messageActions, config, db: client.state });
   return client;
 }
 

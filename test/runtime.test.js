@@ -55,3 +55,47 @@ test('service signals share one graceful shutdown and release listeners',async()
   await new Promise(done=>setImmediate(done));
   assert.equal(host.listenerCount('SIGTERM')+host.listenerCount('SIGINT'),0);
 });
+
+test('registration checks the guild-wide limit, command size and required argument ordering', () => {
+  const { registrationPayload } = require('../scripts/register');
+  assert.equal(registrationPayload(commands).length, commands.size);
+  const validate = body => registrationPayload(new Map([['fixture', { data: { toJSON: () => body } }]]));
+  assert.throws(() => registrationPayload({ size: 101 }), /100 guild/);
+  assert.throws(() => validate({ name: 'x', description_localizations: { fr: 'a'.repeat(8000) } }), /command size/);
+  assert.throws(() => validate({ options: [{ name: 'a', type: 3 }, { name: 'b', type: 3, required: true }] }), /Required option/);
+});
+
+test('the guild message action defers privately and rerolls the selected giveaway', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { PermissionsBitField, PermissionFlagsBits, ApplicationCommandType } = require('discord.js');
+  const { messageActions } = require('../src/catalog');
+  const store = require('../src/engagement/store');
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  store.init(db);
+  const targetId = '100000000000000021', previous = '100000000000000022', next = '100000000000000023';
+  store.startGiveaway(db, guildId, 'raffle', channelId, targetId, 'Trophy', 3600, 1, 1000);
+  for (const member of [previous, next]) store.enter(db, guildId, 'raffle', member, 2000, []);
+  store.draw(db, guildId, 'raffle', false, 3000, new Map([[previous, 1]]));
+  const guild = { id: guildId, members: { fetch: async ({ user, force }) => {
+    assert.equal(force, true);
+    return { id: user, user: { id: user, bot: false }, permissions: new PermissionsBitField(PermissionFlagsBits.ManageGuild), roles: { cache: new Map() } };
+  } } };
+  const replies = [], edits = [];
+  const bot = '100000000000000024';
+  const client = { user: { id: bot }, guilds: { cache: new Map([[guildId, guild]]) },
+    channels: { fetch: async () => ({ guildId, messages: { fetch: async () => ({ author: { id: bot }, edit: async p => edits.push(p) }) } }) } };
+  const i = {
+    id: '100000000000000025', targetId, guildId, guild, channelId, client, user: { id: memberId, bot: false },
+    commandName: 'Reroll giveaway', isChatInputCommand: () => false, isMessageContextMenuCommand: () => true,
+    inCachedGuild: () => true, deferReply: async p => { assert.equal(p.flags, MessageFlags.Ephemeral); i.deferred = i.ephemeral = true; },
+    editReply: async p => replies.push(p),
+  };
+  const config = { server: { id: guildId }, client: {}, role: {} };
+  assert.equal(messageActions.get(i.commandName).data.toJSON().type, ApplicationCommandType.Message);
+  await handleInteraction(i, { client, config, db, commands, features, messageActions });
+  assert.deepEqual(JSON.parse(store.giveaway(db, guildId, 'raffle').winners), [next]);
+  assert.match(replies[0].content, /Draw 2/);
+  assert.deepEqual(replies[0].allowedMentions.parse, []);
+  assert.equal(edits.length, 1);
+});

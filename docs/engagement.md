@@ -19,6 +19,11 @@ their data.
   prior time; returns a cleanup resource with `stop()`.
 - `voiceStateUpdate(oldState, newState, context)`: settle observed eligible voice
   intervals and reconcile the new presence state.
+- `rerollMessage(interaction, context)`: for an already deferred private message
+  context-menu interaction, resolve `targetId` in its guild/channel, verify
+  current Manage Server permission with a forced uncached member lookup and
+  return an `editReply` payload using the same verified reroll coordinator.
+  Expected denials throw `store.InputError`; the dispatcher renders them privately.
 - `suspend(context)`: discard voice cursors and partial intervals on gateway
   disconnect, reconnecting or guild unavailability.
 - `resume(client, context)`: establish fresh baselines after reconnect; do not
@@ -182,19 +187,19 @@ updating a name updates that member's stored name on their next purchase.
 
 | Command | Behavior |
 | --- | --- |
-| `/giveaway start prize minutes winners? required-role?` | Manage Server required. Post a giveaway for 1 minute to 30 days, with 1–20 winners, default 1. Optionally require one role when entering. The announcement shows its ID and requirement. |
-| `/giveaway wizard required-role?` | Manage Server required. Open a creation form for prize, duration in minutes and winner count; optionally select a required role before opening. Submit to post in the current channel. |
+| `/giveaway start prize minutes winners? required-role? bonus-role? bonus-weight?` | Manage Server required. Post a giveaway for 1 minute to 30 days, with 1–20 winners, default 1. Optionally require one role and configure a weighted bonus role. The announcement shows its ID and rules. |
+| `/giveaway wizard required-role? bonus-role? bonus-weight?` | Manage Server required. Open a creation form for prize, duration in minutes and winner count; optionally select required/bonus roles before opening. Submit to post in the current channel. |
 | `/giveaway settings color? label? emoji? reset?` | Manage Server required. Show or change defaults for new giveaways. Color is six-digit hex or `none`; label is 1–80 characters; emoji is one Unicode emoji or `none`. Use `reset:true` alone to restore all defaults. |
 | `/giveaway enter id` | Enter an open giveaway; also available through its button. |
 | `/giveaway leave id` | Withdraw your own entry while open or paused. You may reenter while open. |
 | `/giveaway info id` | Show the prize, timer/status, winner count or result, entry count, your entry status and announcement link. |
-| `/giveaway list status? page?` | List active (open or paused) giveaways by default, ten per page. Choose `all`, `ended` or `cancelled` to browse past results. Each row links to the announcement. |
+| `/giveaway list status? page?` | List active (open, paused or checking eligibility) giveaways by default, ten per page. Choose `all`, `ended` or `cancelled` to browse past results. Each row links to the announcement. |
 | `/giveaway edit id prize? minutes? winners?` | Manage Server required. Change one or more fields while active. Minutes replace the remaining duration from now, or from the next resume while paused. Entries and the role requirement are retained. |
 | `/giveaway pause id` | Manage Server required. Freeze the remaining timer and stop entries. Paused state survives restart. |
 | `/giveaway resume id` | Manage Server required. Reopen entries and continue with the stored remaining duration. |
-| `/giveaway cancel id` | Manage Server required. Stop an open or paused giveaway without selecting winners. Entries are retained; cancellation cannot be undone or rerolled. |
-| `/giveaway end id` | Manage Server required. End early and select winners. Repeating end preserves the draw. |
-| `/giveaway reroll id` | Manage Server required. Draw from entrants who have never won this giveaway. Must already be ended. |
+| `/giveaway cancel id` | Manage Server required. Stop an open, paused or pending initial draw without selecting winners. Entries are retained; cancellation cannot be undone or rerolled. |
+| `/giveaway end id` | Manage Server required. Close entries, verify current eligibility and select winners. Discord uncertainty postpones the complete draw and retries automatically. Repeating end preserves a completed draw. |
+| `/giveaway reroll id` | Manage Server required. Verify current eligibility and draw from entrants who have never won this giveaway. Must already be ended. Previous posted winners remain unchanged while verification is pending or no eligible entrants remain. |
 
 Every `id` accepts a giveaway ID, its announcement message ID, or its Discord
 message link. Lookup stays within the current server; links must also match the
@@ -215,7 +220,7 @@ button. A configured color renders the post as an embed. Unicode button emoji
 are supported; custom server emoji are not. Colored posts remain pending if
 Embed Links is later revoked, and use the existing durable edit retry path.
 
-Each server can have 20 open or paused giveaways. Each giveaway accepts up to 10,000 distinct
+Each server can have 20 active giveaways, including pending initial draws. Each giveaway accepts up to 10,000 distinct
 human member entries. Repeat clicks do not add entries. Entries close at the exact
 stored deadline, even if the timer has not run. Button handlers verify the stored
 channel, announcement ID and bot author, rejecting copied controls.
@@ -225,16 +230,48 @@ during the role lookup is checked again before saving the entry.
 
 For a required role, both slash and button entry fetch fresh server membership
 before the database transaction. The member must hold that role at entry time.
-The role requirement cannot change after creation. Losing the role later does
-not remove an existing entry; roles are not rechecked during draws. All eligible
-entries have equal weight. There is no administrator bulk-entry import.
+Every new initial draw and reroll also fetches current membership with
+`force:true, cache:false`; stale cached members do not establish eligibility.
+Members who left, became bots or lost the required role are excluded from that
+draw. Only Discord's definitive Unknown Member response is treated as absence.
+Timeouts, permission failures, missing/incomplete member data and other errors
+postpone the entire draw. The bot never draws from a partly verified pool.
 
-Draws use `node:crypto.randomInt` without replacement. If fewer eligible entrants
+The required and bonus role settings are immutable after creation. An optional
+bonus role has an explicitly configured **total** integer weight of 2–100,
+default 2; other eligible members have weight 1. A weight requires a bonus role.
+Bonus weight comes from fresh role data at each draw, including rerolls, and
+never bypasses the required role. Settings apply to this giveaway only. Older
+giveaways without a bonus role remain equally weighted. There is no bulk-entry
+import, paid-service lookup or recurring lottery.
+
+Draws use `node:crypto.randomInt` with weighted sampling without replacement.
+Each selection uses the sum of remaining members' weights, removes the entire
+selected member and repeats. At the 10,000-member and weight-100 limits the total
+is at most 1,000,000, within safe integer/randomInt bounds. If fewer eligible entrants
 remain than the configured winner count, all remaining entrants win. An empty
 giveaway ends without winners; rerolling with no eligible entrants returns an
-error. All previous winners remain excluded from subsequent rerolls. Membership
-is established by the guild interaction when entering; it is not checked again
-at draw time, so a departed member can win. Moderators can reroll when needed.
+error and preserves its previous result. All previous winners remain excluded
+from subsequent rerolls. Existing completed draws, posted winners and history
+are not re-evaluated by an upgrade or a repeated end; an explicit new reroll
+uses the fresh checks.
+
+An initial draw request first persists a job and closes entries in `drawing`
+state. Reroll jobs keep the existing ended result visible. Verification runs
+outside database transactions with at most four concurrent REST member lookups.
+Once the entire candidate pool is confirmed, a transaction checks the saved
+job, giveaway version and round before selecting and storing winners. A
+concurrent cancellation prevents the old verification from committing.
+Unknown eligibility failures retry after one minute with exponential backoff,
+capped at one hour, and jobs survive SQLite restart. `/giveaway info` exposes
+the pending check/retry time. Joined interaction receipts transition from
+pending to the same final result; terminal historical receipts are unchanged.
+
+Discord does not provide an atomic membership/role snapshot: each member is
+verified at the time of their individual REST response, and can change after
+that response. Large pools can take longer because of Discord rate limits;
+all members must be verified successfully in a complete attempt before a draw.
+Failed attempts discard their verification results and recheck the whole pool.
 
 The original interaction reply is the announcement; the module never posts a
 second announcement during retries. Draws and pending announcement versions are
@@ -244,7 +281,8 @@ deleted channels and revoked permissions leave updates pending until corrected;
 `/giveaway info`, `/giveaway list status:ended` and `/giveaway end` still expose the durable result. There is no
 automatic prize delivery.
 
-Each tick processes at most 25 overdue draws and 25 pending announcement edits;
+Each tick queues at most 25 overdue draws, processes at most 25 due eligibility
+jobs and attempts at most 25 pending announcement edits;
 larger backlogs finish over later ticks. Overlapping ticks on the same connection
 are ignored. Due giveaways resume from SQLite after restart. The application must
 keep calling `tick`; ending time is not a guarantee of an immediate announcement
@@ -255,7 +293,9 @@ The existing giveaway and entry tables are unchanged. An additive
 remaining time; old giveaways default to no role requirement. Additive
 `engagement_giveaway_settings` and `engagement_giveaway_styles` tables store
 server defaults and each new giveaway's style. Older giveaways retain their
-original appearance. Original store callers remain supported. Resume, edits,
+original appearance. Additive `engagement_giveaway_weights` and
+`engagement_giveaway_draw_jobs` tables retain bonus configuration and pending
+verification work. Original store callers remain supported. Resume, edits,
 cancellation and withdrawal use interaction receipts; announcement changes use
 the durable edit retry path.
 
@@ -269,16 +309,10 @@ which did not expose readable premium benefits during the December 6, 2026 revie
 Pause/resume, editing and role requirements here are practical additions; this
 is not a verified claim of matching GiveawayBot premium features.
 
-Context-menu reroll, legacy prefix commands, weighted entries, scheduled/repeating giveaways and
-automatic prize fulfillment are not implemented. The slash command is the
-public command interface; timers use the existing dispatcher.
-
-Recurring posts are deferred because the current delivery retry path edits an
-already stored message. Repeated creation needs a durable occurrence record,
-stable send nonce, recovery when Discord accepts a send but its response is lost,
-and fresh creator/channel permissions for every occurrence. Interaction receipts
-alone cannot prove that an ambiguous send did not publish a message. No recurring
-send loop or automatic repost retry is enabled.
+The message context-menu reroll uses the same eligibility, receipts and durable
+delivery path as `/giveaway reroll`. Legacy prefix commands, scheduled/repeating
+giveaways and automatic prize fulfillment are not implemented. Slash commands
+and the reroll message menu are the public interfaces; timers use the existing dispatcher.
 
 ## Persistence and bounds
 
@@ -289,11 +323,19 @@ sort by user ID and queries return at most ten rows.
 
 Every successful interaction mutation uses `BEGIN IMMEDIATE`, a guild/interaction
 unique receipt and synchronous writes. The receipt binds the action and actor,
-retains the result, and returns that same result on replay. Transfers, purchases,
+retains the result, and returns that same terminal result on replay. Giveaway
+draw requests can transition from a persisted pending result to a terminal
+draw/error result. Transfers, purchases,
 cooldown claims, configuration changes, entry creation and manual draws commit
 atomically with their receipts. Failed operations roll back all writes and do not
 consume a cooldown. Passive XP and scheduled draws use synchronous transactions
 and persisted state checks. Database transactions never span Discord requests.
+The synchronous `store.draw(db,guild,id,reroll,now,verifiedWeights?)` remains a
+low-level trusted storage primitive for existing callers. Its optional map
+limits the pool to verified member IDs and weights; the public commands and
+scheduler always supply the freshly verified map through the draw coordinator.
+Direct callers omitting that map retain the old offline sampling behavior and
+must not substitute for the public verified draw path.
 
 Discord edits and role changes are separate external operations. An interaction
 may commit even when its final reply fails; receipts protect committed writes from
@@ -323,7 +365,9 @@ rollback, coin conservation, purchases, permissions, role safety, giveaway
 deadlines, unique entries/draws, rerolls, restart initialization, delivery retry
 and message length limits, pause/resume/edit/cancel transitions, role-gated entry,
 withdrawal, message-link lookup, active-list pagination, modal binding/expiry and
-validation, lost permissions, persisted style defaults, moderator XP adjustments,
+validation, lost permissions, persisted style defaults, fresh draw/reroll
+eligibility, uncertain lookup retries, durable pending receipts, weighted ticket
+boundaries and cancellation races, moderator XP adjustments,
 role/channel policies, voice eligibility and reconnect/gap/duplicate accounting.
 These tests do not verify live Discord API behavior or
 the application's dispatcher, gateway intents or timer wiring.

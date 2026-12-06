@@ -326,4 +326,5 @@ function advanceAdventure(db, guild, user, p, choice, now, roll) {
   return { state: 'active', event, adventure: adventure(db, guild, user, now) };
 }
 
-module.exports = { init, perform, profile, inventory, farm, pet, adventure, level, LIMIT, InputError: economy.InputError };
+module.exports = { init, perform, profile, inventory, farm, pet, adventure, level, LIMIT,
+  ensurePlayer, coins, xp, awardAchievements, InputError: economy.InputError };
