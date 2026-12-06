@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { PermissionsBitField, PermissionFlagsBits: P } = require('discord.js');
 const { processDueMutes, sendLog } = require('../src/moderation/service');
 const { createStore } = require('../src/moderation/store');
+const { assertMuteRoleConfig } = require('../src/moderation/core');
 
 const GUILD = '100000000000000001';
 const USER = '100000000000000002';
@@ -21,8 +22,10 @@ function fixture(store) {
     roles: { highest: { comparePositionTo: (other) => 10 - other.position } },
   };
   const member = {
+    id: USER,
     guild,
     roles: {
+      highest: { position: 1 },
       cache: new Map([[ROLE, role]]),
       async remove(id) {
         calls.push(id);
@@ -86,13 +89,19 @@ function memoryStore() {
     async append(record) {
       records.push(record);
     },
+    async getMuteExpiry(current) { return current.expiryCase; },
+    async appendMuteExpiry(current, record) {
+      if (!current.expiryCase) { await this.append(record); current.expiryCase = record; }
+      return current.expiryCase;
+    },
+    async setMuteRecovery(current, recovery) { current.recovery = { ...recovery }; },
     async removeMute() {
       mute = null;
     },
   };
 }
 
-test('expiry remains compatible with injected append-only stores and historical role configuration', async () => {
+test('expiry uses persistent cursors with historical role configuration', async () => {
   const store = memoryStore(),
     f = fixture(store);
   await f.sweep();
@@ -100,6 +109,35 @@ test('expiry remains compatible with injected append-only stores and historical 
   assert.equal(await store.getMute(), null);
   assert.equal(store.records.length, 1);
   assert.equal(store.records[0].type, 'Unmute');
+});
+
+test('expiry rejects append-only adapters before any Discord or persistence effect', async () => {
+  for (const missing of ['getMuteExpiry', 'appendMuteExpiry']) {
+    const store = memoryStore(), f = fixture(store);
+    delete store[missing];
+    await assert.rejects(f.sweep(), /persistent expiry cursors/);
+    assert.deepEqual(f.calls, []);
+    assert.equal(store.records.length, 0);
+    assert.ok(await store.getMute());
+  }
+});
+
+test('reserved mute-role checks normalize nested support, member and subscription arrays', () => {
+  for (const config of [
+    { role: { support: [ROLE] } }, { role: { support: [['another', [ROLE]]] } },
+    { role: { member: [[ROLE]] } }, { integrations: { memberships: { paid: ['other', [ROLE]] } } },
+  ]) assert.throws(() => assertMuteRoleConfig(config, ROLE), /separate muted role/);
+  assert.doesNotThrow(() => assertMuteRoleConfig({ role: { support: ['other'] } }, ROLE));
+});
+
+test('confirmed active bot grants can be undone after their purpose or permissions change', async () => {
+  const store = memoryStore(), f = fixture(store);
+  f.role.permissions.add(P.Administrator);
+  f.context.config.role.support = [ROLE];
+  f.context.config.role.muted = 'replacement';
+  await f.sweep();
+  assert.deepEqual(f.calls, [ROLE]);
+  assert.equal(await store.getMute(), null);
 });
 
 test('expiry retains its deadline when the history write fails and retries safely', async (t) => {
@@ -150,12 +188,39 @@ test('automatic expiry retains reconfigured or privileged role deadlines for rev
   ]) {
     const store = memoryStore(),
       f = fixture(store);
+    (await store.getMute()).state = 'pending';
     configure(f);
     await f.sweep();
     assert.ok(await store.getMute());
     assert.equal(store.records.length, 0);
     assert.deepEqual(f.calls, []);
   }
+});
+
+test('completed manual role removal is not repeated while its original timeout expires naturally', async () => {
+  const store = memoryStore(), f = fixture(store), current = await store.getMute();
+  const deadline = new Date(Date.now() + 60_000);
+  current.recovery = { timeoutUntil: deadline };
+  f.member.communicationDisabledUntilTimestamp = deadline.getTime();
+  await f.sweep();
+  assert.ok(await store.getMute());
+  assert.deepEqual(f.calls, []);
+  assert.equal(store.records.length, 0);
+  f.member.communicationDisabledUntilTimestamp = null;
+  await f.sweep();
+  assert.equal(await store.getMute(), null);
+  assert.deepEqual(f.calls, []);
+});
+
+test('manual recovery preserves a newer external timeout and never clears it', async () => {
+  const store = memoryStore(), f = fixture(store), current = await store.getMute();
+  current.recovery = { timeoutUntil: new Date(Date.now() + 30_000) };
+  f.member.communicationDisabledUntilTimestamp = Date.now() + 60_000;
+  f.member.timeout = async () => assert.fail('A newer timeout must remain active.');
+  await f.sweep();
+  assert.equal(await store.getMute(), null);
+  assert.equal(store.records[0].type, 'Mute expired');
+  assert.deepEqual(f.calls, []);
 });
 
 test('case logging requires a freshly fetched staff-only destination', async () => {
@@ -358,6 +423,21 @@ test(
       await store.removeMute(GUILD, USER, old);
       assert.equal((await store.getMute(GUILD, USER)).createdAt.getTime(), 2);
       await assert.rejects(store.appendMuteExpiry(old, { type: 'Unmute' }), /saved mute changed/);
+      await assert.rejects(store.setMuteRecovery(old, {}), /saved mute changed/);
+    });
+
+    await t.test('recovery preserves blocked operations and empty completion markers across a restart', async () => {
+      const { connection, store } = await connect();
+      const current = await store.getMute(GUILD, USER);
+      const timeoutUntil = new Date(Date.now() + 60_000);
+      await store.setMuteRecovery(current, { roleID: ROLE, roleBlocked: true, timeoutUntil });
+      await connection.close();
+      const restarted = await connect();
+      const recovered = await restarted.store.getMute(GUILD, USER);
+      assert.deepEqual(recovered.recovery, { roleID: ROLE, roleBlocked: true, timeoutUntil });
+      await restarted.store.setMuteRecovery(recovered, {});
+      await restarted.store.setMuteRecovery(recovered, {});
+      assert.deepEqual((await restarted.store.getMute(GUILD, USER)).recovery, {});
     });
   },
 );

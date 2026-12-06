@@ -8,6 +8,9 @@ const { parseDuration, assertTarget, MAX_TIMEOUT } = require('../src/moderation/
 const { processDueMutes, exclusive, ready } = require('../src/moderation/service');
 const { schemas, createStore } = require('../src/moderation/store');
 
+const { DatabaseSync } = require('node:sqlite');
+const databases = [];
+test.afterEach(() => { for (const db of databases.splice(0)) db.close(); });
 const GUILD = '100000000000000001';
 const ACTOR = '100000000000000002';
 const BOT = '100000000000000003';
@@ -24,6 +27,12 @@ function memoryStore() {
   return {
     records, mutes, locks,
     async append(record) { records.push(record); },
+    async getMuteExpiry(mute) { return mute.expiryCase; },
+    async appendMuteExpiry(mute, row) {
+      if (!mute.expiryCase) { await this.append(row); mute.expiryCase = row; }
+      return mute.expiryCase;
+    },
+    async setMuteRecovery(mute, recovery) { mute.recovery = recovery; return true; },
     async history(serverID, userID, page, size) {
       const matching = records.filter(record => record.serverID === serverID && record.userID === userID).reverse();
       return { records: matching.slice((page - 1) * size, page * size), count: matching.length };
@@ -121,9 +130,18 @@ function fixture(overrides = {}) {
   };
   const store = memoryStore();
   const client = { user: bot.user, guilds: { cache: new Map([[GUILD, guild]]) } };
-  const context = { config: { client: {}, server: {}, channel: {}, role: {}, ...overrides }, moderationStore: store, client };
+  const db = new DatabaseSync(':memory:');
+  databases.push(db);
+  require('../src/moderation').init(db);
+  let request = 0;
+  const context = { db, config: { client: {}, server: {}, channel: {}, role: {}, ...overrides }, moderationStore: store, client };
   return { calls, guild, actor, bot, target, channel, mutedRole, members, options, interaction, store, context, client,
-    run: name => commands.find(command => command.data.name === name).execute(interaction, context) };
+    async run(name) {
+      const fixed = Boolean(interaction.id);
+      if (!fixed) Object.assign(interaction, {id: String(++request), createdTimestamp: Date.now()});
+      try { await commands.find(command => command.data.name === name).execute(interaction, context); }
+      finally { if (!fixed) delete interaction.id; }
+    } };
 }
 
 test('all 13 slash definitions serialize with default moderation permissions', () => {
@@ -554,7 +572,7 @@ test('redelivery and old interactions cannot repeat a moderation mutation', asyn
   f.interaction.createdTimestamp = Date.now();
   await Promise.all([f.run('purge'), f.run('purge')]);
   assert.equal(f.calls.filter(([action]) => action === 'purge').length, 1);
-  moderation.tick(f.client, f.context, Date.now() + 86_400_001);
+  await moderation.tick(f.client, f.context, Date.now() + 86_400_001);
   f.interaction.createdTimestamp -= 16 * 60_000;
   await f.run('purge');
   assert.match(f.interaction.output.content, /expired/);
@@ -693,4 +711,123 @@ test('a process exit between Discord accepting a purge and storing its case cann
   await f.run('purge');
   assert.match(f.interaction.output.content, /already received/);
   assert.equal(f.calls.filter(([action]) => action === 'purge').length, 0);
+});
+
+test('mutating slash commands fail closed without working request storage', async () => {
+  const f = fixture();
+  for (const db of [undefined, new DatabaseSync(':memory:')]) {
+    f.context.db = db;
+    if (db) databases.push(db);
+    await f.run('purge');
+    assert.match(f.interaction.output.content, /request storage is unavailable/);
+    assert.equal(f.calls.filter(([action]) => action === 'purge').length, 0);
+  }
+  await f.run('baninfo');
+  assert.match(f.interaction.output.content, /Banned user/);
+});
+
+test('a clear-history receipt is durable, scoped, visible to staff, and contains no erased reasons', async t => {
+  const { mkdtempSync, rmSync } = require('node:fs');
+  const { tmpdir } = require('node:os');
+  const { join } = require('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'zetacord-clear-'));
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  const f = fixture(), file = join(dir, 'state.sqlite');
+  f.context.db = new DatabaseSync(file);
+  require('../src/moderation').init(f.context.db);
+  f.store.records.push({serverID:GUILD,userID:TARGET,reason:'sensitive case text'});
+  await f.run('clearhistory');
+  f.context.db.close();
+  f.context.db = new DatabaseSync(file);
+  t.after(() => f.context.db.close());
+  await f.run('history');
+  assert.match(f.interaction.output.content, /1 removed/);
+  assert.ok(f.interaction.output.content.includes(ACTOR));
+  assert.doesNotMatch(f.interaction.output.content, /sensitive case text/);
+  const row = f.context.db.prepare('SELECT * FROM moderation_history_clears').get();
+  assert.equal(row.guild,GUILD);
+  assert.equal(row.member,TARGET);
+  assert.ok(!JSON.stringify(row).includes('sensitive case text'));
+  f.options.user = {id:OTHER, username:'Other'};
+  await f.run('history');
+  assert.doesNotMatch(f.interaction.output.content, /history clear/);
+});
+
+test('history clear fails before deletion if its audit cannot be saved, and preserves uncertain outcomes', async () => {
+  const f = fixture();
+  f.context.db.exec('DROP TABLE moderation_history_clears');
+  let deletes = 0;
+  f.store.clearHistory = async () => { deletes++; throw Error('connection lost'); };
+  await f.run('clearhistory');
+  assert.equal(deletes,0);
+  require('../src/moderation').init(f.context.db);
+  await f.run('clearhistory');
+  assert.equal(deletes,1);
+  await f.run('history');
+  assert.match(f.interaction.output.content, /outcome unconfirmed/);
+});
+
+test('channel actions record a channel subject and never add a case against the moderator', async () => {
+  const f = fixture();
+  for (const name of ['purge','lock','unlock']) await f.run(name);
+  assert.equal(f.store.records.length,3);
+  for (const row of f.store.records) {
+    assert.equal(row.channelID,CHANNEL);
+    assert.equal(row.channelName,'general');
+    assert.equal(row.moderatorID,ACTOR);
+    assert.equal(row.userID,undefined);
+    const embed = require('../src/moderation/service').logEmbed(row).toJSON();
+    assert.equal(embed.fields[0].name,'Target channel');
+    assert.ok(embed.fields[0].value.includes(CHANNEL));
+  }
+  assert.equal((await f.store.history(GUILD,ACTOR,1,5)).count,0);
+});
+
+test('a queued case prevents history deletion until it can be drained, then stays cleared', async () => {
+  const f = fixture({server:{id:GUILD}});
+  const append = f.store.append;
+  f.store.append = async () => { throw Error('temporary write failure'); };
+  await f.run('ban');
+  assert.equal(f.calls.filter(([name]) => name === 'ban').length,1);
+  assert.equal(f.store.records.length,0);
+  let deletes = 0;
+  const clear = f.store.clearHistory;
+  f.store.clearHistory = async (...args) => { deletes++; return clear(...args); };
+  await f.run('clearhistory');
+  assert.equal(deletes,0);
+  f.store.append = append;
+  await f.run('clearhistory');
+  assert.equal(deletes,1);
+  const row = f.context.db.prepare('SELECT removed FROM moderation_history_clears').get();
+  assert.equal(row.removed,1);
+  await require('../src/moderation').tick(f.client, f.context, Date.now() + 86_400_000);
+  assert.equal(f.store.records.length,0);
+});
+
+test('losing Administrator while queued cases drain prevents history deletion', async () => {
+  const f = fixture({server:{id:GUILD}});
+  const append = f.store.append;
+  f.store.append = async () => { throw Error('write unavailable'); };
+  await f.run('ban');
+  f.store.append = async record => {
+    await append(record);
+    f.actor.permissions = new PermissionsBitField();
+  };
+  await f.run('clearhistory');
+  assert.match(f.interaction.output.content, /Administrator/);
+  assert.equal(f.store.records.length,1);
+  assert.equal(f.context.db.prepare('SELECT COUNT(*) AS n FROM moderation_history_clears').get().n,0);
+});
+
+test('clearing an already recorded expiry completes cleanup so the case cannot reappear', async () => {
+  const f = fixture();
+  const expired = {serverID:GUILD, userID:TARGET, type:'Unmute', reason:'Expired'};
+  await f.store.createMute({serverID:GUILD,userID:TARGET,kind:'timeout',expiresAt:new Date(0),
+    expiryLogID:'saved-case',expiryCase:expired});
+  f.store.records.push(expired);
+  await f.run('clearhistory');
+  assert.equal(f.store.mutes.size,0);
+  assert.equal(f.store.records.length,0);
+  await processDueMutes(f.client,f.context,f.store);
+  assert.equal(f.store.records.length,0);
 });

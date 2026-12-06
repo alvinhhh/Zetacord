@@ -1,7 +1,7 @@
 'use strict';
 
 const { EmbedBuilder, PermissionFlagsBits: P } = require('discord.js');
-const { configuredGuild, display, truncate, assertRole, assertMuteRoleConfig, assertSafeMuteRole } = require('./core');
+const { ModerationError, configuredGuild, display, truncate, assertMuteRoleRemoval } = require('./core');
 const { getStore, closeStore } = require('./store');
 const { assertStaffAudience } = require('../administration/common');
 
@@ -20,10 +20,11 @@ async function exclusive(key, action) {
   }
 }
 
-function makeRecord(guild, user, actor, type, reason, extra = {}) {
+function makeRecord(guild, target, actor, type, reason, extra = {}) {
   const now = new Date();
   return {
-    serverID: guild.id, userID: user.id, userName: user.username || user.id,
+    serverID: guild.id,
+    ...(extra.channelID ? { channelName: target.name || target.id } : { userID: target.id, userName: target.username || target.id }),
     mod: display(actor), moderatorID: actor.id, type, reason,
     date: `${String(now.getUTCMonth() + 1).padStart(2, '0')}/${String(now.getUTCDate()).padStart(2, '0')}/${now.getUTCFullYear()}`,
     createdAt: now, ...extra,
@@ -33,11 +34,11 @@ function makeRecord(guild, user, actor, type, reason, extra = {}) {
 function logEmbed(record) {
   const embed = new EmbedBuilder().setTitle(record.type).setColor(0x5865f2)
     .addFields(
-      { name: 'Target', value: truncate(`${record.userName} (${record.userID})`, 1024) },
+      record.channelID ? { name: 'Target channel', value: truncate(`${record.channelName || 'Channel'} (${record.channelID})`, 1024) } :
+        { name: 'Target', value: truncate(`${record.userName} (${record.userID})`, 1024) },
       { name: 'Moderator', value: truncate(`${record.mod} (${record.moderatorID || 'automatic'})`, 1024) },
       { name: 'Reason', value: truncate(record.reason, 1024) || 'No reason recorded.' },
     ).setTimestamp(record.createdAt || new Date());
-  if (record.channelID) embed.addFields({ name: 'Channel', value: record.channelID });
   if (record.duration) embed.addFields({ name: 'Duration', value: `${record.duration / 1000}s` });
   return embed;
 }
@@ -60,8 +61,27 @@ async function sendLog(guild, context, record) {
 
 async function recordAction(store, guild, context, record) {
   const warnings = [];
-  try { await store.append(record); }
-  catch { warnings.push('The action completed, but its history could not be saved.'); }
+  if (context.db) {
+    const outbox = require('./case-outbox');
+    let saved;
+    try { saved = outbox.prepare(record); }
+    catch { warnings.push('The action completed, but its case has invalid details and could not be saved.'); }
+    let pending;
+    if (saved) {
+      try { pending = outbox.enqueue(context.db, saved); }
+      catch {
+        try { await store.append(saved); }
+        catch { warnings.push('The action completed, but its case could not be saved.'); }
+      }
+    }
+    if (pending) {
+      try { await outbox.deliver(context, pending.id, store); }
+      catch { warnings.push('The action completed. Its history was saved locally and will be retried.'); }
+    }
+  } else {
+    try { await store.append(record); }
+    catch { warnings.push('The action completed, but its history could not be saved.'); }
+  }
   if (!await sendLog(guild, context, record)) warnings.push('The configured log channel could not be updated.');
   return warnings.length ? ` ${warnings.join(' ')}` : '';
 }
@@ -69,49 +89,74 @@ async function recordAction(store, guild, context, record) {
 async function processDueMutes(client, context, store, now = new Date()) {
   const guildIDs = [...client.guilds.cache.keys()].filter(id => configuredGuild(context.config, id));
   if (!guildIDs.length) return;
+  if (typeof store.getMuteExpiry !== 'function' || typeof store.appendMuteExpiry !== 'function') {
+    throw new ModerationError('The moderation store must support persistent expiry cursors before mute expiry can run.');
+  }
   const due = await store.dueMutes(guildIDs, now);
   for (const record of due) {
     // Check again even when an injected store returns an invalid or stale record.
     if (!guildIDs.includes(record.serverID)) continue;
     try { await exclusive(`member:${record.serverID}:${record.userID}`, async () => {
       const current = await store.getMute(record.serverID, record.userID);
-      if (!current || new Date(current.expiresAt) > now) return;
+      if (!current || current.serverID !== record.serverID || current.userID !== record.userID ||
+          !Number.isFinite(new Date(current.expiresAt).getTime()) || new Date(current.expiresAt) > now) return;
       const guild = client.guilds.cache.get(record.serverID);
       if (!guild || !configuredGuild(context.config, guild.id) || guild.available === false) return;
-      const savedExpiry = await store.getMuteExpiry?.(current);
+      const savedExpiry = await store.getMuteExpiry(current);
       if (savedExpiry) {
         // The Discord action and case already completed before an interrupted cleanup.
         await store.removeMute(guild.id, current.userID, current);
         await sendLog(guild, context, savedExpiry);
         return;
       }
+      if (current.recovery && typeof store.setMuteRecovery !== 'function') {
+        throw new ModerationError('The moderation store must support saved mute recovery before expiry can run.');
+      }
       let member;
       try { member = await guild.members.fetch({ user: record.userID, force: true }); }
       catch (error) { if (Number(error.code) !== 10007) throw error; }
       if (member && member.guild?.id !== guild.id) return;
-      if (member && current.kind === 'role' && member.roles.cache.has(current.roleID)) {
-        assertMuteRoleConfig(context.config, current.roleID);
-        const configuredRole = context.config.role?.muted;
-        if (configuredRole && configuredRole !== current.roleID) throw new Error('The muted role configuration changed.');
-        const role = await guild.roles.fetch(current.roleID, { force: true });
+      const roleID = current.recovery ? current.recovery.roleID : current.kind === 'role' && current.roleID;
+      if (member && roleID && member.roles.cache.has(roleID)) {
+        if (current.recovery?.roleBlocked) {
+          throw new ModerationError(`Removal of role ${roleID} from member ${current.userID} was not authorized. Verify permissions and use /unmute again, or remove the role in Discord.`);
+        }
+        const role = await guild.roles.fetch(roleID, { force: true });
         const bot = await guild.members.fetchMe({ force: true });
-        assertRole(guild, bot, bot, role);
-        // A former muted role may have been repurposed since the mute was saved.
-        await assertSafeMuteRole(guild, role);
-        await member.roles.remove(current.roleID, 'Mute expired');
+        if (member.id === guild.ownerId || member.id === bot.id ||
+            bot.roles.highest.comparePositionTo(member.roles.highest) <= 0) {
+          throw new ModerationError('The bot must be above the member and cannot unmute the server owner or itself.');
+        }
+        await assertMuteRoleRemoval(guild, bot, bot, role, context.config, current);
+        await member.roles.remove(roleID, 'Mute expired');
+      }
+      if (current.recovery?.roleID) {
+        const remaining = { ...current.recovery };
+        delete remaining.roleID;
+        delete remaining.roleBlocked;
+        await store.setMuteRecovery(current, remaining);
+        current.recovery = remaining;
+      }
+      if (current.recovery?.timeoutUntil && member?.communicationDisabledUntilTimestamp > now.getTime() &&
+          member.communicationDisabledUntilTimestamp === new Date(current.recovery.timeoutUntil).getTime()) {
+        // A failed manual timeout removal remains tracked until Discord expires it.
+        // Never retry a timeout clear against a subsequently replaced timeout.
+        return;
       }
       // Discord expires native timeouts itself. Never clear a newer timeout set outside the bot.
-      const laterTimeout = current.kind === 'timeout' && member?.communicationDisabledUntilTimestamp > new Date(current.expiresAt).getTime() + 1000;
+      const laterTimeout = member?.communicationDisabledUntilTimestamp > now.getTime() &&
+        (current.recovery || current.kind === 'timeout' && member.communicationDisabledUntilTimestamp > new Date(current.expiresAt).getTime() + 1000);
       let expired = makeRecord(guild, { id: current.userID, username: current.userName },
         client.user, laterTimeout ? 'Mute expired' : 'Unmute',
-        laterTimeout ? 'Saved mute expired; a later Discord timeout remains active.' : 'Mute expired');
+        laterTimeout ? 'Saved mute expired; a different Discord timeout remains active.' : 'Mute expired');
       // Keep the deadline for retry when saving the expiry fails.
-      if (store.appendMuteExpiry) expired = await store.appendMuteExpiry(current, expired);
-      else await store.append(expired);
+      expired = await store.appendMuteExpiry(current, expired);
       await store.removeMute(guild.id, current.userID, current);
       await sendLog(guild, context, expired);
-    }); } catch {
-      console.error('A saved mute could not be expired; it will be retried.');
+    }); } catch (error) {
+      console.error(error instanceof ModerationError
+        ? `Saved mute for member ${record.userID}, role ${record.roleID || 'none'} needs review: ${error.message}`
+        : 'A saved mute could not be expired; it will be retried.');
     }
   }
 }

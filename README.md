@@ -81,4 +81,6 @@ Existing tickets use the member ID in the channel topic under the tickets catego
 
 GPL-3.0. See [LICENSE](LICENSE).
 
-Discord can accept an action before its reply reaches the bot. Moderation requests use the interaction ID to prevent duplicate changes on redelivery. If a result is uncertain, check the member, channel or case history before issuing a new command.
+Discord can accept an action before its reply reaches the bot. Moderation requests use the interaction ID to prevent duplicate changes on redelivery. Completed actions whose case write is interrupted are queued in SQLite for delivery to MongoDB. A process exit between Discord accepting a change and SQLite recording its case can leave the case history incomplete. Check Discord’s audit log and the affected member or channel before issuing a new command.
+
+`/clearhistory` keeps a separate SQLite audit entry with the target, moderator, timestamp and confirmed deletion count. Staff can see the latest clear in `/history`. An unconfirmed count means the bot recorded the request and lost confirmation of the MongoDB result. The audit entry contains no deleted case text.

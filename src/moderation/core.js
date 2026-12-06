@@ -59,8 +59,28 @@ function assertRole(guild, actor, bot, role) {
 }
 
 function assertMuteRoleConfig(config, roleID) {
-  const reserved = [config.role?.support, config.role?.member, ...Object.values(config.integrations?.memberships || {})];
+  const flatten = value => Array.isArray(value) ? value.flatMap(flatten)
+    : typeof value === 'string' && value ? [value] : [];
+  const reserved = flatten([config.role?.support, config.role?.member,
+    ...Object.values(config.integrations?.memberships || {})]);
   if (reserved.includes(roleID)) throw new ModerationError('Configure a separate muted role from support, member and subscription roles.');
+}
+
+async function assertMuteRoleRemoval(guild, actor, bot, role, config, saved) {
+  assertRole(guild, actor, bot, role);
+  // An active cursor proves this exact role was granted by the bot. Undoing that
+  // grant must remain possible if its permissions or configured purpose changed.
+  if (saved?.state === 'active' && saved.kind === 'role' && saved.roleID === role.id) return;
+  try {
+    assertMuteRoleConfig(config, role.id);
+    if (saved && config.role?.muted && config.role.muted !== role.id) {
+      throw new ModerationError('The configured muted role changed.');
+    }
+    await assertSafeMuteRole(guild, role);
+  } catch (error) {
+    if (!(error instanceof ModerationError)) throw error;
+    throw new ModerationError(`The assignment of role ${role.id} to member ${saved?.userID || 'selected'} is unconfirmed. Check its purpose and remove it in Discord if appropriate, then run /unmute again. ${error.message}`);
+  }
 }
 
 async function assertSafeMuteRole(guild, role) {
@@ -102,4 +122,4 @@ function truncate(value, limit) {
 }
 
 module.exports = { ModerationError, MAX_TIMEOUT, MAX_ROLE_MUTE, parseDuration, has,
-  requirePermission, assertTarget, assertRole, assertMuteRoleConfig, assertSafeMuteRole, display, auditReason, configuredGuild, truncate };
+  requirePermission, assertTarget, assertRole, assertMuteRoleConfig, assertMuteRoleRemoval, assertSafeMuteRole, display, auditReason, configuredGuild, truncate };
