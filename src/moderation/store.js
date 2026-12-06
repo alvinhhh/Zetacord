@@ -90,4 +90,13 @@ async function getStore(context) {
   return promise;
 }
 
-module.exports = { getStore, createStore, schemas };
+async function closeStore(context) {
+  const owner = context.client || context;
+  const promise = stores.get(owner);
+  if (!promise) return;
+  stores.delete(owner);
+  const store = await promise.catch(() => null);
+  await store?.close();
+}
+
+module.exports = { getStore, closeStore, createStore, schemas };

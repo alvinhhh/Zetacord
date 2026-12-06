@@ -47,7 +47,8 @@ const servermanage = new SlashCommandBuilder().setName('servermanage').setDescri
     .addSubcommand(s => channel(threshold(metric(s.setName('set').setDescription('Set a milestone')))))
     .addSubcommand(s => threshold(metric(s.setName('remove').setDescription('Remove a milestone')))))
   .addSubcommand(s => metric(s.setName('activity').setDescription('Recorded daily activity totals'))
-    .addIntegerOption(o => o.setName('days').setDescription('UTC days').setMinValue(1).setMaxValue(30)))
+    .addIntegerOption(o => o.setName('days').setDescription('UTC days').setMinValue(1).setMaxValue(30))
+    .addStringOption(o=>o.setName('format').setDescription('Report format').addChoices({name:'Text',value:'text'},{name:'Chart',value:'chart'})))
   .addSubcommand(s => s.setName('invites').setDescription('Recent invite attribution for a member')
     .addUserOption(o => o.setName('member').setDescription('Member').setRequired(true)));
 
@@ -104,7 +105,7 @@ async function tick(client, ctx, now = Date.now()) {
   } finally { running.delete(ctx.db); }
 }
 
-module.exports = { commands, init: C.init, ready, memberAdd, memberRemove, tick,
+module.exports = { commands, init: C.init, ready, resume: ready, memberAdd, memberRemove, tick,
   component: roles.component, reaction: roles.reaction, reactionRemove: (r, u, ctx) => roles.reaction(r, u, ctx, true),
   message: activity.message, voiceStateUpdate: activity.voiceStateUpdate,
   memberUpdate: feeds.memberUpdate, auditLogEntryCreate: feeds.auditLogEntryCreate, serverEvent: feeds.serverEvent,

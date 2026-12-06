@@ -25,7 +25,7 @@ async function staff(interaction, ctx, roles = false) {
   return actor;
 }
 async function reply(interaction, content) {
-  const payload = { content, allowedMentions: { parse: [] } };
+  const payload = { ...(typeof content==='string'?{content}:content), allowedMentions: { parse: [] } };
   return interaction.deferred || interaction.replied ? interaction.editReply(payload) : interaction.reply({ ...payload, flags: MessageFlags.Ephemeral });
 }
 const textTypes = [ChannelType.GuildText, ChannelType.GuildAnnouncement];

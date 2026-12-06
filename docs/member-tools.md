@@ -15,7 +15,7 @@ These tools use the shared `node:sqlite` `DatabaseSync` connection in `context.d
 | `/servertools starboard set channel threshold`, `starboard off` | Configure or disable starred message links. |
 | `/servertools forms create name prompt channel`, `forms remove name` | Create/update or remove a staff form. |
 | `/servertools voice set lobby limit`, `voice off` | Configure a join-to-create voice lobby or stop room creation. |
-| `/servertools counter set kind channel`, `counter remove kind` | Rename a designated existing voice channel with a member, channel, or role count. |
+| `/servertools counter set kind channel`, `counter remove kind` | Rename an existing voice channel with a member, bot, human, role membership, channel type, role, emoji, sticker or boost count. A custom name accepts `{count}` with plain, grouped or compact numbers. |
 
 All command acknowledgments are ephemeral. Configuration requires a freshly fetched member with **Manage Server**. Selecting a channel also requires the operator's **View Channel** and **Manage Channels** there. Discord's default slash-command permission setting is supplemented by these runtime checks. These tools never assign roles or give room creators extra permissions.
 

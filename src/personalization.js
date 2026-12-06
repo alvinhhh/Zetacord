@@ -147,35 +147,58 @@ const appearance = new SlashCommandBuilder()
       ),
   );
 
-appearance.addSubcommand(s=>s.setName('welcome').setDescription('Configure an illustrated welcome card for the welcome channel')
-  .addBooleanOption(o=>o.setName('enabled').setDescription('Include a welcome card').setRequired(true))
-  .addStringOption(o=>o.setName('background').setDescription('Background hex color'))
-  .addStringOption(o=>o.setName('accent').setDescription('Accent hex color')));
-function welcomeCard(db,member) {
-  const style=db?.prepare('SELECT * FROM welcome_styles WHERE guild=?').get(member.guild.id);
+appearance.addSubcommand((s) =>
+  s
+    .setName('welcome')
+    .setDescription('Configure an illustrated welcome card for the welcome channel')
+    .addBooleanOption((o) => o.setName('enabled').setDescription('Include a welcome card').setRequired(true))
+    .addStringOption((o) => o.setName('background').setDescription('Background hex color'))
+    .addStringOption((o) => o.setName('accent').setDescription('Accent hex color')),
+);
+function welcomeCard(db, member) {
+  const style = db?.prepare('SELECT * FROM welcome_styles WHERE guild=?').get(member.guild.id);
   if (!style) return null;
-  const canvas=createCanvas(800,240),ctx=canvas.getContext('2d');
-  ctx.fillStyle=style.background;ctx.fillRect(0,0,800,240);
-  ctx.fillStyle=style.accent;ctx.fillRect(0,0,12,240);
-  ctx.fillStyle=contrast(style.background);ctx.font='24px sans-serif';
-  ctx.fillText(member.guild.name,42,55,712);
-  ctx.font='bold 48px sans-serif';ctx.fillText(member.displayName,42,133,712);
-  ctx.font='23px sans-serif';ctx.fillText('Member '+Number(member.guild.memberCount).toLocaleString('en-US'),42,192);
-  return {attachment:canvas.toBuffer('image/png'),name:'welcome.png',description:member.displayName+' joined '+member.guild.name};
+  const canvas = createCanvas(800, 240),
+    ctx = canvas.getContext('2d');
+  ctx.fillStyle = style.background;
+  ctx.fillRect(0, 0, 800, 240);
+  ctx.fillStyle = style.accent;
+  ctx.fillRect(0, 0, 12, 240);
+  ctx.fillStyle = contrast(style.background);
+  ctx.font = '24px sans-serif';
+  ctx.fillText(member.guild.name, 42, 55, 712);
+  ctx.font = 'bold 48px sans-serif';
+  ctx.fillText(member.displayName, 42, 133, 712);
+  ctx.font = '23px sans-serif';
+  ctx.fillText('Member ' + Number(member.guild.memberCount).toLocaleString('en-US'), 42, 192);
+  return {
+    attachment: canvas.toBuffer('image/png'),
+    name: 'welcome.png',
+    description: member.displayName + ' joined ' + member.guild.name,
+  };
 }
 async function changeAppearance(i, c) {
   permitted(i, c, PermissionFlagsBits.ManageGuild);
   const action = i.options.getSubcommand();
-  if (action==='welcome') {
-    if (!i.options.getBoolean('enabled',true)) {
+  if (action === 'welcome') {
+    if (!i.options.getBoolean('enabled', true)) {
       c.db.prepare('DELETE FROM welcome_styles WHERE guild=?').run(i.guildId);
-      return i.reply({content:'Welcome cards disabled.',flags:MessageFlags.Ephemeral});
+      return i.reply({ content: 'Welcome cards disabled.', flags: MessageFlags.Ephemeral });
     }
     if (!c.config.channel.welcome) fail('Configure channel.welcome first.');
-    const bg=i.options.getString('background')||defaults.background,accent=i.options.getString('accent')||defaults.accent;
-    if (!hex.test(bg)||!hex.test(accent)) fail('Use six-digit hex colors.');
-    c.db.prepare('INSERT INTO welcome_styles VALUES(?,?,?) ON CONFLICT(guild) DO UPDATE SET background=excluded.background,accent=excluded.accent').run(i.guildId,bg,accent);
-    return i.reply({content:'Welcome card enabled.',files:[welcomeCard(c.db,i.member)],flags:MessageFlags.Ephemeral});
+    const bg = i.options.getString('background') || defaults.background,
+      accent = i.options.getString('accent') || defaults.accent;
+    if (!hex.test(bg) || !hex.test(accent)) fail('Use six-digit hex colors.');
+    c.db
+      .prepare(
+        'INSERT INTO welcome_styles VALUES(?,?,?) ON CONFLICT(guild) DO UPDATE SET background=excluded.background,accent=excluded.accent',
+      )
+      .run(i.guildId, bg, accent);
+    return i.reply({
+      content: 'Welcome card enabled.',
+      files: [welcomeCard(c.db, i.member)],
+      flags: MessageFlags.Ephemeral,
+    });
   }
   if (action === 'settings') {
     let prefix = i.options.getString('prefix');
@@ -206,25 +229,7 @@ async function changeAppearance(i, c) {
   }
   if (i.user.id !== c.config.client.owner) fail('Only the configured bot owner can edit account images.');
   const file = i.options.getAttachment('image', true);
-  const url = new URL(file.url);
-  if (
-    url.protocol !== 'https:' ||
-    !['cdn.discordapp.com', 'media.discordapp.net'].includes(url.host) ||
-    !url.pathname.startsWith('/attachments/') ||
-    file.size > 5 * 1024 * 1024 ||
-    !['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.contentType)
-  )
-    fail('Choose a Discord image attachment under 5 MiB.');
-  const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(8000) });
-  if (!response.ok) fail('The image attachment is unavailable.');
-  const chunks = [];
-  let size = 0;
-  for await (const bytes of response.body) {
-    size += bytes.length;
-    if (size > 5 * 1024 * 1024) fail('The image exceeds 5 MiB.');
-    chunks.push(bytes);
-  }
-  const image = Buffer.concat(chunks);
+  const { bytes: image } = await require('./attachments').readImage(file, 5);
   if (i.options.getString('kind', true) === 'avatar') await c.client.user.setAvatar(image);
   else await c.client.user.setBanner(image);
   await i.editReply('Profile image updated.');

@@ -1,24 +1,32 @@
 const { EmbedBuilder, Events, MessageFlags } = require('discord.js');
 const { handleMessage } = require('./general');
 
-async function welcome(member, { config }) {
+async function welcome(member, { config, db }) {
   const channel = member.guild.channels.cache.get(config.channel.welcome);
   if (config.role.member && !config.channel.verification) {
     await member.roles.add(config.role.member, 'New server member');
   }
   if (!channel?.isSendable()) return;
-  const embed = new EmbedBuilder().setColor(config.client.color)
-    .setTitle(`Welcome to ${member.guild.name}`).setThumbnail(member.displayAvatarURL())
+  const embed = new EmbedBuilder()
+    .setColor(config.client.color)
+    .setTitle(`Welcome to ${member.guild.name}`)
+    .setThumbnail(member.displayAvatarURL())
     .setDescription(`<@${member.id}> joined. ${member.guild.memberCount} members.`);
   if (config.server.ip) embed.addFields({ name: 'Server address', value: config.server.ip });
   if (config.server.store) embed.addFields({ name: 'Store', value: config.server.store });
   if (config.channel.tickets) embed.addFields({ name: 'Support', value: `<#${config.channel.tickets}>` });
-  if (config.channel.verification) embed.addFields({ name: 'Verification', value: `<#${config.channel.verification}>` });
-  await channel.send({ embeds: [embed] });
+  if (config.channel.verification)
+    embed.addFields({ name: 'Verification', value: `<#${config.channel.verification}>` });
+  const card = require('./personalization').welcomeCard(db, member);
+  if (card) embed.setImage('attachment://welcome.png');
+  await channel.send({ embeds: [embed], ...(card ? { files: [card] } : {}) });
 }
 
 function messageText(message) {
-  return (message.content || (message.attachments.size ? '[Attachment]' : '[Content unavailable]')).slice(0, 1024);
+  return (message.content || (message.attachments.size ? '[Attachment]' : '[Content unavailable]')).slice(
+    0,
+    1024,
+  );
 }
 
 async function audit(before, after, { config }) {
@@ -26,10 +34,15 @@ async function audit(before, after, { config }) {
   if (after && before.content === after.content) return;
   const channel = before.guild.channels.cache.get(config.channel.logs);
   if (!channel?.isSendable()) return;
-  const embed = new EmbedBuilder().setColor(config.client.color).setTitle(after ? 'Message edited' : 'Message deleted')
-    .addFields({ name: 'Member', value: `${before.author.tag} (${before.author.id})` },
+  const embed = new EmbedBuilder()
+    .setColor(config.client.color)
+    .setTitle(after ? 'Message edited' : 'Message deleted')
+    .addFields(
+      { name: 'Member', value: `${before.author.tag} (${before.author.id})` },
       { name: 'Channel', value: `<#${before.channelId}>` },
-      { name: after ? 'Before' : 'Content', value: messageText(before) }).setTimestamp();
+      { name: after ? 'Before' : 'Content', value: messageText(before) },
+    )
+    .setTimestamp();
   if (after) embed.addFields({ name: 'After', value: messageText(after) });
   await channel.send({ embeds: [embed] });
 }
@@ -44,21 +57,28 @@ async function handleInteraction(i, context) {
   if (!i.isChatInputCommand() && !i.isMessageComponent() && !i.isModalSubmit()) return;
   try {
     if (!i.inCachedGuild() || i.guildId !== config.server.id) {
-      return await i.reply({ content: 'Use Zetacord in its configured server.', flags: MessageFlags.Ephemeral });
+      return await i.reply({
+        content: 'Use Zetacord in its configured server.',
+        flags: MessageFlags.Ephemeral,
+      });
     }
     if (i.isChatInputCommand()) {
       const command = commands.get(i.commandName);
       if (command) return await command.execute(i, context);
     } else {
       for (const feature of features) {
-        if (feature.component && await feature.component(i, context)) return;
+        if (feature.component && (await feature.component(i, context))) return;
       }
     }
-    await i.reply({ content: 'This command or control is out of date. Open /help.', flags: MessageFlags.Ephemeral });
+    await i.reply({
+      content: 'This command or control is out of date. Open /help.',
+      flags: MessageFlags.Ephemeral,
+    });
   } catch (error) {
     if (!error.expose) logError('Interaction', error);
     let content = 'Zetacord could not finish this action. Check the current state before trying again.';
-    if (error.code === 50013 || error.code === 50001) content = 'Zetacord lacks access. Check its channel permissions and role position.';
+    if (error.code === 50013 || error.code === 50001)
+      content = 'Zetacord lacks access. Check its channel permissions and role position.';
     if (error.code === 50007) content = 'Discord could not deliver the direct message.';
     if (error.expose === true) content = error.message;
     const payload = { content, flags: MessageFlags.Ephemeral };
@@ -70,29 +90,159 @@ async function handleInteraction(i, context) {
 
 function attach(client, context) {
   const { config, features } = context;
-  const home = id => id === config.server.id;
-  function on(event, fn) {
-    client.on(event, (...args) => Promise.resolve().then(() => fn(...args)).catch(e => logError(event, e)));
+  const home = (id) => id === config.server.id;
+  const cleanups = [];
+  const active = new Set();
+  let closed = false;
+  let initialized = false;
+  function track(label, fn) {
+    if (closed) return;
+    const job = Promise.resolve()
+      .then(fn)
+      .catch((e) => logError(label, e));
+    active.add(job);
+    job.finally(() => active.delete(job));
   }
-  on(Events.Error, e => logError('Client', e));
+  function on(event, fn) {
+    client.on(event, (...args) => track(event, () => fn(...args)));
+  }
+  async function run(hook, args, stopOnHandled = false) {
+    for (const feature of features) {
+      if (!feature[hook] || (hook === 'message' && feature.textCommand)) continue;
+      try {
+        const result = await feature[hook](...args, context);
+        if (stopOnHandled && result === true) return true;
+      } catch (error) {
+        logError(hook, error);
+        if (stopOnHandled && feature.failClosed?.includes(hook)) return true;
+      }
+    }
+    return false;
+  }
+  const ticking = new Set();
+  async function tick() {
+    if (closed) return;
+    await Promise.all(
+      features.map(async (feature) => {
+        if (!feature.tick || ticking.has(feature)) return;
+        ticking.add(feature);
+        try {
+          await feature.tick(client, context, Date.now());
+        } catch (error) {
+          logError('Scheduled action', error);
+        } finally {
+          ticking.delete(feature);
+        }
+      }),
+    );
+  }
+  on(Events.Error, (e) => logError('Client', e));
   on(Events.ClientReady, async () => {
-    await client.user.setPresence({ activities: [{ name: config.server.ip || '/help' }] });
+    if (initialized || closed) return;
+    initialized = true;
+    client.user.setPresence({ activities: [{ name: config.server.ip || '/help' }] });
     console.log(`Zetacord connected as ${client.user.tag}.`);
-    for (const feature of features) if (feature.ready) await feature.ready(client, context);
+    for (const feature of features) {
+      try {
+        if (closed) break;
+        const resource = await feature.ready?.(client, context);
+        if (resource?.stop) cleanups.push(() => resource.stop());
+      } catch (error) {
+        if (error.startupMessage) console.error(error.startupMessage);
+        else logError('Startup', error);
+      }
+    }
+    if (!closed) {
+      const timer = setInterval(() => track('Scheduled actions', tick), 30_000);
+      timer.unref();
+      cleanups.push(() => clearInterval(timer));
+      await tick();
+    }
   });
-  on(Events.InteractionCreate, i => handleInteraction(i, context));
-  on(Events.MessageCreate, m => home(m.guildId) && handleMessage(m, context));
-  on(Events.GuildMemberAdd, m => home(m.guild.id) && welcome(m, context));
-  on(Events.MessageDelete, m => home(m.guildId) && audit(m, null, context));
-  on(Events.MessageUpdate, (m, n) => home(m.guildId) && audit(m, n, context));
-  on(Events.MessageReactionAdd, async (r, u) => {
+  let suspended = false;
+  const shardMatches = (id) => client.guilds.cache.get(config.server.id)?.shardId === id;
+  async function suspend() {
+    if (!initialized || suspended) return;
+    suspended = true;
+    await run('suspend', []);
+  }
+  async function resume() {
+    if (!suspended) return;
+    suspended = false;
+    await run('resume', [client]);
+  }
+  on(Events.ShardDisconnect, (_, id) => shardMatches(id) && suspend());
+  on(Events.ShardReconnecting, (id) => shardMatches(id) && suspend());
+  on(Events.ShardResume, (id) => shardMatches(id) && resume());
+  on(Events.ShardReady, (id) => shardMatches(id) && resume());
+  on(Events.GuildUnavailable, (guild) => home(guild.id) && suspend());
+  on(Events.GuildAvailable, (guild) => home(guild.id) && resume());
+  on(
+    Events.AutoModerationActionExecution,
+    (event) => home(event.guild?.id) && run('autoModerationActionExecution', [event]),
+  );
+  on(Events.InteractionCreate, (i) => handleInteraction(i, context));
+  on(Events.MessageCreate, async (m) => {
+    if (!home(m.guildId) || m.author.bot || m.webhookId) return;
+    if (await run('filterMessage', [m], true)) return;
+    await Promise.all([
+      run('message', [m]),
+      (async () => {
+        if (!(await run('textCommand', [m], true))) await handleMessage(m, context);
+      })(),
+    ]);
+  });
+  on(Events.GuildMemberAdd, async (m) => {
+    if (home(m.guild.id) && !(await run('memberAdd', [m], true))) await welcome(m, context);
+  });
+  on(Events.GuildMemberRemove, (m) => home(m.guild.id) && run('memberRemove', [m]));
+  on(Events.GuildMemberUpdate, (a, b) => home(b.guild.id) && run('memberUpdate', [a, b]));
+  on(
+    Events.GuildAuditLogEntryCreate,
+    (entry, guild) => home(guild.id) && run('auditLogEntryCreate', [entry, guild]),
+  );
+  on(Events.InviteCreate, (invite) => home(invite.guild?.id) && run('inviteCreate', [invite]));
+  for (const event of [
+    Events.ChannelCreate,
+    Events.ChannelUpdate,
+    Events.ChannelDelete,
+    Events.GuildRoleCreate,
+    Events.GuildRoleUpdate,
+    Events.GuildRoleDelete,
+  ]) {
+    on(event, (...args) => {
+      const subject = args.at(-1);
+      if (home(subject.guild?.id)) return run('serverEvent', [event, subject]);
+    });
+  }
+  on(Events.VoiceStateUpdate, (a, b) => home(b.guild.id) && run('voiceStateUpdate', [a, b]));
+  on(Events.MessageDelete, async (m) => {
+    if (home(m.guildId)) {
+      await run('messageDelete', [m]);
+      await audit(m, null, context);
+    }
+  });
+  on(Events.MessageUpdate, async (m, n) => {
+    if (home(m.guildId)) {
+      await run('messageUpdate', [m, n]);
+      await audit(m, n, context);
+    }
+  });
+  async function reaction(hook, r, u) {
     if (!home(r.message.guildId) || u.bot) return;
-    if (r.partial) r = await r.fetch();
+    // Fetch the message first. A removed reaction can have no remaining users.
     if (r.message.partial) await r.message.fetch();
+    if (hook === 'reaction' && r.partial) r = await r.fetch();
     if (u.partial) u = await u.fetch();
-    if (u.bot) return;
-    for (const feature of features) if (feature.reaction) await feature.reaction(r, u, context);
-  });
+    if (!u.bot) await run(hook, [r, u]);
+  }
+  on(Events.MessageReactionAdd, (r, u) => reaction('reaction', r, u));
+  on(Events.MessageReactionRemove, (r, u) => reaction('reactionRemove', r, u));
+  return async () => {
+    closed = true;
+    await Promise.allSettled([...active]);
+    await Promise.allSettled(cleanups.splice(0).map((cleanup) => Promise.resolve().then(cleanup)));
+  };
 }
 
 module.exports = { attach, handleInteraction, welcome, audit };

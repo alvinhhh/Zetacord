@@ -1,0 +1,17 @@
+services:
+  audio:
+    image: ghcr.io/lavalink-devs/lavalink:4.2.2
+    environment:
+      SERVER_PORT: "2333"
+      LAVALINK_SERVER_PASSWORD: ${LAVALINK_PASSWORD:?Set LAVALINK_PASSWORD in the bot environment}
+      LAVALINK_SERVER_SOURCES_HTTP: "true"
+      LAVALINK_SERVER_SOURCES_LOCAL: "false"
+    ports:
+      - "127.0.0.1:${ZETACORD_AUDIO_PORT:-2333}:2333"
+    depends_on:
+      - library
+  library:
+    image: busybox:1.37.0
+    command: ["httpd", "-f", "-p", "8080", "-h", "/media"]
+    volumes:
+      - "./library:/media:ro"

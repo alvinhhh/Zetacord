@@ -54,3 +54,13 @@ Database changes commit before Discord messages are sent or edited. An interrupt
 Register `require('./arena')` as a feature in `src/catalog.js`, after the collection feature so its tables are initialized. Exports are `commands`, `component`, `init(db)`, `ready(client, context)`, and `tick(client, context, now)`. Existing interaction routing and scheduled feature hooks provide the required wiring. No additional gateway events or dependencies are required.
 
 Arena tables are separate from `cards`, `card_owners`, `card_players`, and `card_preferences`. The feature reads existing ownership and character metadata, and reads collection-key counts for profiles. It writes only its own `arena_*` tables. Tests use mocked Discord objects and real SQLite, including restart recovery, ownership invalidation, replay binding, turn limits, ability costs, expiry, leaderboard idempotence, and unchanged collection assets. Live Discord delivery and permission behavior require deployment verification.
+
+## Server character catalog
+
+Use `/collection add` for a single character. To import a catalog, set the guild ID in local configuration and prepare a JSON array:
+
+```json
+[{"id":"crest","name":"Crest","series":"The Crossing","pool":"game"}]
+```
+
+Preview with `node --env-file-if-exists=.env scripts/import-characters.js characters.json --dry-run`, then remove `--dry-run` to apply. Existing identical characters are skipped. Conflicting IDs abort the batch. Pools are `anime` and `game`. IDs use lowercase letters, numbers, underscores or hyphens. Manage Server can use `/collection artwork` to attach a PNG, JPEG, WebP or GIF up to 1 MiB to a character for this server. Rolls and character details display the saved image.

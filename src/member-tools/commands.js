@@ -1,3 +1,4 @@
+const { choices: counterKinds } = require('./counters');
 const { randomBytes } = require('node:crypto');
 const {
   SlashCommandBuilder, PermissionFlagsBits: P, ChannelType, MessageFlags,
@@ -148,11 +149,14 @@ const servertools = {
     .addSubcommandGroup(g => g.setName('counter').setDescription('Rename designated voice channels with server counts')
       .addSubcommand(s => s.setName('set').setDescription('Use an existing voice channel as a counter')
         .addStringOption(o => o.setName('kind').setDescription('Count to display').setRequired(true).addChoices(
-          { name: 'Members', value: 'members' }, { name: 'Channels', value: 'channels' }, { name: 'Roles', value: 'roles' }))
-        .addChannelOption(o => o.setName('channel').setDescription('Voice channel to rename').addChannelTypes(ChannelType.GuildVoice).setRequired(true)))
+          ...counterKinds))
+        .addChannelOption(o => o.setName('channel').setDescription('Voice channel to rename').addChannelTypes(ChannelType.GuildVoice).setRequired(true))
+        .addStringOption(o=>o.setName('template').setDescription('Channel name with {count}, such as Members · {count}').setMaxLength(80))
+        .addStringOption(o=>o.setName('notation').setDescription('Number format').addChoices(...['plain','grouped','compact'].map(value=>({name:value,value}))))
+        .addRoleOption(o=>o.setName('role').setDescription('Role to count for role members')))
       .addSubcommand(s => s.setName('remove').setDescription('Stop updating a counter; keep its channel')
         .addStringOption(o => o.setName('kind').setDescription('Counter kind').setRequired(true).addChoices(
-          { name: 'Members', value: 'members' }, { name: 'Channels', value: 'channels' }, { name: 'Roles', value: 'roles' })))),
+          ...counterKinds)))),
   async execute(i, context) {
     const db = ready(i, context);
     await i.deferReply({ flags: MessageFlags.Ephemeral });
@@ -206,6 +210,7 @@ const servertools = {
     }
     const kind = i.options.getString('kind', true);
     if (sub === 'remove') {
+      db.prepare('DELETE FROM mt_counter_styles WHERE guild_id=? AND kind=?').run(i.guildId,kind);
       db.prepare('DELETE FROM mt_counters WHERE guild_id=? AND kind=?').run(i.guildId, kind);
       return edit(i, 'Counter updates disabled.');
     }
@@ -215,6 +220,12 @@ const servertools = {
       || db.prepare('SELECT 1 FROM mt_voice_rooms WHERE channel_id=?').get(channel.id)) fail('The lobby and temporary rooms cannot be used as counters.');
     const used = db.prepare('SELECT kind FROM mt_counters WHERE guild_id=? AND channel_id=?').get(i.guildId, channel.id);
     if (used && used.kind !== kind) fail('That channel is already used by another counter.');
+    const template=i.options.getString('template'), notation=i.options.getString('notation') || 'plain';
+    if (template && !template.includes('{count}')) fail('Include {count} in the counter name.');
+    const role=kind==='role' ? i.options.getRole('role') : null;
+    if (kind==='role' && (!role || role.guild.id!==i.guildId)) fail('Choose the role to count.');
+    db.prepare('INSERT INTO mt_counter_styles VALUES(?,?,?,?,?) ON CONFLICT(guild_id,kind) DO UPDATE SET template=excluded.template,notation=excluded.notation,role_id=excluded.role_id')
+      .run(i.guildId,kind,template ?? null,notation,role?.id ?? null);
     db.prepare(`INSERT INTO mt_counters(guild_id,kind,channel_id) VALUES(?,?,?) ON CONFLICT(guild_id,kind)
       DO UPDATE SET channel_id=excluded.channel_id,updated_ms=0`).run(i.guildId, kind, channel.id);
     return edit(i, 'Counter configured. Updates run at most once every ten minutes.');

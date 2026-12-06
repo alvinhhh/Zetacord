@@ -1,3 +1,4 @@
+const { metric, counterName } = require('./counters');
 const { PermissionFlagsBits: P, ChannelType, EmbedBuilder } = require('discord.js');
 const { init, runtime, locked, cooldown, home, quiet } = require('./store');
 const { freshChannel, freshMember, has, publicText, canRead, staffDestination } = require('./access');
@@ -240,6 +241,7 @@ async function deliverForms(client, guild, context, now) {
 async function refreshCounters(guild, context, now) {
   const { db } = context;
   const counters = db.prepare('SELECT * FROM mt_counters WHERE guild_id=? AND updated_ms<=?').all(guild.id, now - 600000);
+  const snapshot={};
   for (const row of counters) {
     // Advance before the API call so failures do not trigger rapid rename retries.
     db.prepare('UPDATE mt_counters SET updated_ms=? WHERE guild_id=? AND kind=?').run(now, guild.id, row.kind);
@@ -247,10 +249,8 @@ async function refreshCounters(guild, context, now) {
       const channel = await freshChannel(guild, row.channel_id);
       const bot = await freshMember(guild, guild.client.user.id);
       if (channel?.type !== ChannelType.GuildVoice || !has(channel, bot, P.ViewChannel, P.ManageChannels)) continue;
-      let name;
-      if (row.kind === 'members') name = `Members: ${guild.memberCount}`;
-      if (row.kind === 'channels') name = `Channels: ${(await guild.channels.fetch()).size}`;
-      if (row.kind === 'roles') name = `Roles: ${(await guild.roles.fetch()).size}`;
+      const style=db.prepare('SELECT * FROM mt_counter_styles WHERE guild_id=? AND kind=?').get(guild.id,row.kind);
+      const name=counterName(row.kind,await metric(row.kind,guild,style?.role_id,snapshot),style);
       if (name && channel.name !== name) await channel.setName(name, 'Server statistics counter');
     } catch { /* Retry at the next scheduled update, respecting Discord rename limits. */ }
   }

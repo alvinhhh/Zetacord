@@ -12,7 +12,7 @@ const channelId = '100000000000000003';
 
 test('a Discord interaction payload produces a private member count callback', async t => {
   const config = loadConfig({ DISCORD_GUILD_ID: guildId }, '/nonexistent-zetacord/config.json');
-  const client = buildClient(config);
+  const client = buildClient(config, ':memory:');
   t.after(() => client.destroy());
   assert.ok(client.options.intents.has(GatewayIntentBits.MessageContent));
   const guild = new Guild(client, { id: guildId, name: 'Test', member_count: 12 });
@@ -42,4 +42,16 @@ test('each of the original commands has a registered slash equivalent', () => {
   for (const name of legacy) assert.ok(commands.has(name), name);
   const options = commands.get('ticket').data.toJSON().options.map(option => option.name);
   for (const name of ['add', 'close', 'remove', 'rename', 'stafflock']) assert.ok(options.includes(name), name);
+});
+
+test('service signals share one graceful shutdown and release listeners',async()=>{
+  const {EventEmitter}=require('node:events');
+  const {shutdownOnSignal}=require('../index');
+  const host=new EventEmitter();let resolve;let calls=0;
+  const barrier=new Promise(done=>{resolve=done});
+  shutdownOnSignal({destroy:async()=>{calls++;await barrier;}},host);
+  host.emit('SIGTERM');host.emit('SIGINT');
+  assert.equal(calls,1);resolve();
+  await new Promise(done=>setImmediate(done));
+  assert.equal(host.listenerCount('SIGTERM')+host.listenerCount('SIGINT'),0);
 });

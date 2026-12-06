@@ -4,7 +4,15 @@
 
 Give Zetacord Connect and Speak in a regular guild voice channel. Start a Lavalink v4 server with Discord voice support, then set `LAVALINK_URL` (HTTP or HTTPS origin) and `LAVALINK_PASSWORD` in Zetacord’s environment. Use TLS when connecting across a network. Lavalink performs streaming and decoding. Provider links and search depend on its source managers, plugins and the provider's availability. [Lavalink configuration](https://lavalink.dev/configuration/config/file.html)
 
-For a predictable first track, put an HTTP audio file you control in the server library, enable the HTTP source on Lavalink and restart the bot with this local configuration.
+For a local audio server, set `LAVALINK_URL=http://127.0.0.1:2333` and a strong `LAVALINK_PASSWORD` in the bot's `.env`. From the repository root, run:
+
+```sh
+docker compose --env-file .env -f examples/audio/compose.yaml up -d
+```
+
+The example serves an original sound-check clip inside the Compose network. The example config includes `integrations.musicLibrary.soundcheck` pointing at `http://library:8080/soundcheck.ogg`. Restart Zetacord, join voice and use `!play library:soundcheck`. You can put additional recordings in a private mounted directory and add their library names to your local config. Run the same Compose command with `down` in place of `up -d` to stop the audio services.
+
+For a different library, put an HTTP audio file you control in the server library, enable the HTTP source on Lavalink and restart the bot with this local configuration.
 
 ```json
 {
@@ -19,7 +27,7 @@ Choose a text search source using `integrations.musicSearch`. The default is `sc
 
 Join a voice channel and run `/music play query:library:intro` or `!play library:intro`. `/music library` lists names. `/music lyrics` reads operator-supplied text. Keep signed and credential-bearing URLs out of the library. A provider may expose the source URI through track metadata.
 
-Use `/music queue`, `now`, `search`, `pause`, `resume`, `seek`, `volume`, `loop`, `filter`, `skip`, `move`, `remove` or `shuffle` in the same voice channel. Members can vote to skip. Set `role.dj` to allow shared playback controls. Manage Server and the sole listener also qualify. `/music playlist` saves and replays personal lists. `like`, `liked` and `history` store favorites and recent titles. The current queue and skip votes last for the player session. Prefix shortcuts include `!p`, `!q`, `!np` and `!dc`.
+Use `/music queue`, `now`, `search`, `pause`, `resume`, `seek`, `volume`, `loop`, `filter`, `skip`, `move`, `remove` or `shuffle` in the same voice channel. Members can vote to skip. Set `role.dj` to allow shared playback controls. Manage Server and the sole listener also qualify. `/music playlist` saves and replays personal lists. `like`, `liked` and `history` store favorites and recent titles. The current queue and skip votes last for the player session. Prefix shortcuts include `!p`, `!q`, `!np` `!dc`, `!replay` and `!loopqueue`.
 
 ## Social alerts
 
@@ -52,6 +60,6 @@ If your Discord application is eligible for monetization, create user subscripti
 
 ## Appearance, birthdays and reputation
 
-`/appearance settings` changes the local prefix, embed color and bot activity. An empty prefix in configuration or the command's `off` setting disables prefix commands. Enable Message Content to use a prefix. Manage Server can change the bot nickname, and the configured bot owner can change the account avatar or banner. `/rankcard style` saves two colors for an enrolled member's XP card.
+`/appearance settings` changes the local prefix, embed color and bot activity. An empty prefix in configuration or the command's `off` setting disables prefix commands. Enable Message Content to use a prefix. `/appearance welcome` enables a customized PNG in the configured welcome channel. Manage Server can change the bot nickname, and the configured bot owner can change the account avatar or banner. `/rankcard style` saves two colors for an enrolled member's XP card.
 
 `/birthday set` records a month and day. `/birthday upcoming` lists upcoming opt-in birthdays. Manage Server chooses an announcement channel and members can withdraw with `/birthday remove`. Announcements follow UTC, including February 29 in leap years. `/reputation give` lets each member thank one other member per UTC day. Reputation, XP, staff-awarded points and spendable coins are separate balances.

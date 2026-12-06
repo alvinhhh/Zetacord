@@ -19,7 +19,7 @@ function fixture(t) {
   const other = { id: ids.other, user: { id: ids.other }, permissions: all };
   const members = new Collection([[actor.id, actor], [bot.id, bot], [other.id, other]]);
   const roles = new Collection([[ids.support, { id: ids.support }], [ids.legacySupport, { id: ids.legacySupport }]]);
-  const guild = { id: ids.guild, roles: { async fetch(id) { return id ? roles.get(id) : roles; } },
+  const guild = { id: ids.guild, roles: { async fetch(id) { events.push(['roles-fetch', id]); return id ? roles.get(id) : roles; } },
     members: { me: bot, async fetch(value) { events.push(['member-fetch', value]); return members.get(typeof value === 'string' ? value : value.user); } } };
   const channels = new Collection();
   function makeChannel(id, type = ChannelType.GuildText) {
@@ -79,6 +79,24 @@ test('ticketpanel schema provides setup, publish, list, remove and five custom q
   assert.equal(schema.name, 'ticketpanel');
   assert.deepEqual(schema.options.map(row => row.name), ['setup', 'publish', 'list', 'remove']);
   assert.equal(schema.options[0].options.filter(row => row.name.startsWith('question_')).length, 5);
+});
+
+test('commands, direct opens and modal submissions acknowledge before any Discord lookup', async t => {
+  const f = fixture(t);
+  let start = f.events.length; await f.setup();
+  assert.equal(f.events[start][0], 'defer');
+  start = f.events.length; const button = await f.publish();
+  assert.equal(f.events[start][0], 'defer');
+  start = f.events.length; await panels.component(button, f.c);
+  assert.equal(f.events[start][0], 'defer');
+
+  const form = fixture(t); await form.setup(['Question']); const questionButton = await form.publish();
+  start = form.events.length; await panels.component(questionButton, form.c);
+  assert.deepEqual(form.events.slice(start).map(event => event[0]), ['modal']);
+  const modal = form.events.at(-1)[1];
+  start = form.events.length; await panels.component(form.submitted(modal), form.c);
+  assert.equal(form.events[start][0], 'defer');
+  assert.ok(form.events.slice(start).some(event => event[0] === 'member-fetch'));
 });
 
 test('multiple panels persist independently and listing stays within Discord embed limits', async t => {

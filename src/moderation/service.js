@@ -2,7 +2,7 @@
 
 const { EmbedBuilder } = require('discord.js');
 const { configuredGuild, display, truncate } = require('./core');
-const { getStore } = require('./store');
+const { getStore, closeStore } = require('./store');
 
 const locks = new Map();
 async function exclusive(key, action) {
@@ -98,17 +98,22 @@ const running = new WeakMap();
 async function ready(client, context) {
   if (running.has(client)) return running.get(client);
   if (!context.config?.client?.database && !context.moderationStore) return;
-  let busy = false;
-  async function sweep() {
-    if (busy) return;
-    busy = true;
-    try { await processDueMutes(client, context, await getStore(context)); }
-    catch { console.error('Moderation expiry check failed; pending mutes will be retried.'); }
-    finally { busy = false; }
+  let active;
+  function sweep() {
+    if (active) return active;
+    active = getStore(context).then(store => processDueMutes(client, context, store))
+      .catch(() => console.error('Moderation expiry check failed; pending mutes will be retried.'))
+      .finally(() => { active = null; });
+    return active;
   }
   const timer = setInterval(sweep, 15000);
   timer.unref?.();
-  const handle = { stop() { clearInterval(timer); running.delete(client); } };
+  const handle = { async stop() {
+    clearInterval(timer);
+    running.delete(client);
+    await active;
+    await closeStore(context);
+  } };
   running.set(client, handle);
   await sweep();
   return handle;

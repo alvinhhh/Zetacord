@@ -1,6 +1,6 @@
 # Zetacord
 
-Zetacord is a Discord bot for a single community server. It carries forward [Multicord](https://github.com/alvinhhh/Multicord)’s moderation, support tickets, staff tools and Minecraft server information, with slash commands, private replies and games.
+Zetacord is a Discord bot for a single community server. It carries forward [Multicord](https://github.com/alvinhhh/Multicord)’s moderation, support tickets, staff tools and Minecraft server information, with slash commands, private replies and a compact prefix help menu. It also includes music, moderation automation, community games, personal reminders, social feeds and server management.
 
 ## Run the bot
 
@@ -49,6 +49,23 @@ Open `/help` in the server. For a local check without Discord credentials, run `
 | `/roll`, `/coinflip`, `/choose` | Roll up to 20 dice, flip a coin, or pick from a list. Set `share` to post the result to the channel. |
 
 Tic-tac-toe and trivia keep the current turn in the Discord message, so restarting Zetacord preserves a game until its deadline.
+
+## Expanded commands
+
+Open `!help` for a public category menu, `!help music` for usage, or `/help` for a private guide. The menu reads the registered command catalog. Selecting a category shows its commands privately. In channels, try `!starter` and `!fish` for the arcade, or `!wa` and `!wg` to roll an anime or game character.
+
+| Start here | Commands |
+| --- | --- |
+| Server automation | `/automod`, `/escalation`, `/workflow`, `/managedembed`, `/timedpost`, `/customcommand`, `/macro`, `/autoresponder`, `/tag` |
+| Community tools | `/reminder`, `/highlight`, `/afk`, `/form`, `/servertools`, `/rolemenu`, `/servermanage` |
+| Levels, coins and giveaways | `/xp enroll`, `/rankcard show`, `/economy`, `/points`, `/giveaway`, `/birthday`, `/reputation` |
+| Arcade and character collecting | `/arcade start` supplies equipment for fishing, farming and expeditions. `/collection roll` opens a public character claim. Members can sell arcade inventory through `/market`, trade characters, maintain wishlists, buy roll upgrades and challenge another collector with `/arena`. |
+| Music and social alerts | `/music play`, `!play`, `/music playlist`, `/feed add` |
+| Personalization and integrations | `/appearance`, `/creative`, `/membership`, optional Discord-authenticated operator dashboard |
+
+Browse the [command reference](docs/commands.md) or see the [feature comparison](docs/features.md) for coverage of the nine reference bots. Setup details are in [Automation](docs/automation.md), [Workflows](docs/workflows.md), [Engagement](docs/engagement.md), [Arcade](docs/arcade.md), [Member tools](docs/member-tools.md), [Integrations](docs/integrations.md), [Ticket panels](docs/ticket-panels.md), [Voice links](docs/voice-links.md) and [Dashboard](docs/dashboard.md).
+
+Run one bot process per server database. Keep `storage/zetacord.sqlite` on persistent storage. To select different files, set `ZETACORD_CONFIG_FILE` and `ZETACORD_STATE_FILE` to absolute paths. Use separate configuration and state files when hosting another server. Shut down the bot before copying the SQLite file and any `-wal` and `-shm` sidecars, or use SQLite's online backup facility. MongoDB retains the moderation cases and mute deadlines. Features that inspect message text, including prefix commands, message filters and highlights, require Message Content in the Discord portal. If you disable the prefix, set `client.messageContent` to true to continue receiving message text.
 
 ## Migrating Multicord
 

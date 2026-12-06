@@ -140,7 +140,7 @@ test('a Discord quiz button edits the original ephemeral message through its int
   const { commands, features } = require('../src/catalog');
   const { handleInteraction } = require('../src/events');
   const config = loadConfig({ DISCORD_GUILD_ID: '100000000000000010' }, '/nonexistent-zetacord/config.json');
-  const client = buildClient(config);
+  const client = buildClient(config, ':memory:');
   t.after(() => client.destroy());
   const guild = new Guild(client, { id: config.server.id, name: 'Test' });
   client.guilds.cache.set(guild.id, guild);

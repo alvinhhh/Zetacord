@@ -110,6 +110,27 @@ async function report(interaction, ctx, now = Date.now()) {
   const days = interaction.options.getInteger('days') || 7;
   const rows = series(ctx, interaction.guild.id, metric, days, now);
   const total = ctx.db.prepare('SELECT value FROM sm_totals WHERE guild=? AND metric=?').get(interaction.guild.id, metric)?.value || 0;
+  if (interaction.options.getString('format')==='chart') {
+    const {createCanvas}=require('@napi-rs/canvas');
+    const canvas=createCanvas(800,330), drawing=canvas.getContext('2d');
+    const dayMs=86400000, first=Math.floor(now/dayMs)*dayMs-(days-1)*dayMs;
+    const values=new Map(rows.map(r=>[r.day,r.value]));
+    const max=Math.max(1,...values.values());
+    drawing.fillStyle='#182337';drawing.fillRect(0,0,800,330);
+    drawing.fillStyle='#fff';drawing.font='26px sans-serif';
+    drawing.fillText(metric.replace('_',' ')+' · '+days+' days',32,44);
+    drawing.font='16px sans-serif';drawing.fillText('Daily peak '+Number(max===1&&!rows.length?0:max.toFixed(2)),32,75);
+    const width=736/days;
+    for(let index=0;index<days;index++) {
+      const date=new Date(first+index*dayMs).toISOString().slice(0,10);
+      const height=(values.get(date)||0)/max*160;
+      drawing.fillStyle='#94d5cc';drawing.fillRect(32+index*width,260-height,Math.max(1,width-3),height);
+    }
+    drawing.fillStyle='#fff';drawing.fillRect(32,260,736,1);
+    const start=new Date(first).toISOString().slice(0,10),end=new Date(now).toISOString().slice(0,10);
+    drawing.fillText(start,32,295);drawing.textAlign='right';drawing.fillText(end+' UTC',768,295);
+    return {files:[{name:'activity.png',attachment:canvas.toBuffer('image/png'),description:metric+' daily totals from '+start+' to '+end+'; recorded total '+Number(total.toFixed(2))}]};
+  }
   return `${metric}: ${Number(total.toFixed(2))} recorded total. UTC daily totals (${days} days):\n${rows.map(row => `${row.day}: ${Number(row.value.toFixed(2))}`).join('\n') || 'No recorded activity.'}`.slice(0, 1950);
 }
 async function tick(client, ctx, now) {

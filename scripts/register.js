@@ -1,11 +1,12 @@
 const { REST, Routes } = require('discord.js');
 const { loadConfig, requireSettings } = require('../src/config');
 const { commands } = require('../src/catalog');
+const { leaves } = require('./command-list');
 
 async function register() {
   const payload = Array.from(commands.values(), command => command.data.toJSON());
   if (process.argv.includes('--dry-run')) {
-    console.log(`Validated ${payload.length} server commands.`);
+    console.log(`Validated ${payload.length} server commands (${payload.flatMap(command=>leaves(command)).length} callable paths).`);
     return;
   }
   const config = loadConfig();

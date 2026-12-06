@@ -2,7 +2,8 @@
   "client": {
     "prefix": "!",
     "color": "#5865F2",
-    "owner": ""
+    "owner": "",
+    "messageContent": false
   },
   "server": {
     "id": "",
@@ -40,6 +41,16 @@
     "notify4": "",
     "na": "",
     "eu": "",
-    "au": ""
+    "au": "",
+    "dj": ""
+  },
+  "integrations": {
+    "rss": {},
+    "musicLibrary": {
+      "soundcheck": "http://library:8080/soundcheck.ogg"
+    },
+    "memberships": {},
+    "musicLyrics": {},
+    "musicSearch": "scsearch"
   }
 }

@@ -6,3 +6,4 @@ storage/config.json
 coverage/
 *.log
 .DS_Store
+storage/*.sqlite*

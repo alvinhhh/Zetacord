@@ -148,7 +148,7 @@ async function deliver(row, c, now, read = entries) {
       allowedMentions: { parse: [] },
       embeds: [
         new EmbedBuilder()
-          .setAuthor({ name: row.kind + ' · ' + row.account })
+          .setAuthor({ name: (row.kind + ' · ' + row.account).slice(0, 256) })
           .setTitle((post.title || 'New post').slice(0, 256))
           .setURL(post.url),
       ],

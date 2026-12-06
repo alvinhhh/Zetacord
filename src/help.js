@@ -19,13 +19,13 @@ function groupsFor(commands) {
   return groups;
 }
 
-function help(guild, context, query = '', aliases = {}) {
+function help(guild, context, query = '', aliases = {}, sectionOnly = false) {
   const { config, commands } = context;
   const prefix = config.client.prefix;
   const embed = new EmbedBuilder().setColor(config.client.color);
-  let key = query.trim().toLowerCase();
+  let key = query.trim();
   if (prefix && key.startsWith(prefix)) key = key.slice(prefix.length);
-  key = key.replace(/^\//, '').trim();
+  key = key.replace(/^\//, '').trim().toLowerCase();
   const groups = groupsFor(commands);
   const group = [...groups.keys()].find((section) => section.toLowerCase() === key);
   if (!key || ['classic', 'all', 'more'].includes(key)) {
@@ -42,7 +42,7 @@ function help(guild, context, query = '', aliases = {}) {
       .addOptions([...groups.keys()].map((section) => ({ label: section, value: section })));
     return { embeds: [embed], components: [new ActionRowBuilder().addComponents(menu)] };
   }
-  if (group && !commands.has(key)) {
+  if (group && (sectionOnly || !commands.has(key))) {
     embed.setTitle(group);
     for (const name of groups.get(group).sort())
       embed.addFields({ name: '/' + name, value: commands.get(name).data.description });
@@ -57,9 +57,10 @@ function help(guild, context, query = '', aliases = {}) {
         ? music.aliases[key]
         : key
       : null;
-  const {shortcuts: games}=require('./game-shortcuts');
-  const gameName=prefix && Object.hasOwn(games,key) ? games[key].slice(0,2).join(' ') : null;
-  const resolved = gameName || (Object.hasOwn(aliases, key) ? aliases[key] : musicName ? 'music ' + musicName : key);
+  const { shortcuts: games } = require('./game-shortcuts');
+  const gameName = prefix && Object.hasOwn(games, key) ? games[key].slice(0, 2).join(' ') : null;
+  const resolved =
+    gameName || (Object.hasOwn(aliases, key) ? aliases[key] : musicName ? 'music ' + musicName : key);
   const [root, ...path] = (ticketActions.has(resolved) ? 'ticket ' + resolved : resolved).split(/\s+/);
   const cmd = commands.get(root);
   if (!cmd) return { content: 'Unknown command. Use /help to browse the command guide.' };
@@ -102,7 +103,7 @@ function help(guild, context, query = '', aliases = {}) {
     { name: 'Category', value: section, inline: true },
   );
   const shortcuts = Object.keys(aliases).filter((a) => aliases[a] === resolved && a !== old);
-  shortcuts.push(...Object.keys(games).filter(k=>games[k].slice(0,2).join(' ')===name));
+  shortcuts.push(...Object.keys(games).filter((k) => games[k].slice(0, 2).join(' ') === name));
   if (prefix && shortcuts.length)
     embed.addFields({
       name: 'Prefix aliases',

@@ -5,7 +5,7 @@ const defaults = require('../storage/config.example.json');
 const configFile = path.join(__dirname, '../storage/config.json');
 const snowflake = /^\d{17,20}$/;
 
-function loadConfig(env = process.env, file = configFile) {
+function loadConfig(env = process.env, file = env.ZETACORD_CONFIG_FILE || configFile) {
   let saved = {};
   try {
     saved = JSON.parse(fs.readFileSync(file, 'utf8'));

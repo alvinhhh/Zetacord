@@ -87,9 +87,9 @@ const data = new SlashCommandBuilder().setName('ticketpanel').setDescription('Co
 
 async function execute(i, c) {
   const guild = inGuild(i, c); const db = database(c);
+  await i.deferReply({ flags: MessageFlags.Ephemeral });
   const actor = await currentMember(i, c, true);
   const action = i.options.getSubcommand();
-  await i.deferReply({ flags: MessageFlags.Ephemeral });
   if (action === 'list') {
     const rows = db.prepare('SELECT * FROM ticket_panels WHERE guild_id=? AND enabled=1 ORDER BY panel_id LIMIT 25').all(guild.id);
     if (!rows.length) return reply(i, 'No ticket panels configured.');
@@ -166,8 +166,6 @@ async function component(i, c) {
   const guild = inGuild(i, c); const db = database(c);
   db.prepare('DELETE FROM ticket_panel_forms WHERE expires_at<=?').run(Date.now());
   const parts = i.customId.split(':');
-  const actor = await currentMember(i, c);
-  await sourceAccess(i, c, actor);
   if (parts[2] === 'open' && parts.length === 5) {
     const revision = Number(parts[4]);
     if (!Number.isSafeInteger(revision) || revision < 1) fail('Invalid ticket panel.');
@@ -175,9 +173,13 @@ async function component(i, c) {
     const post = db.prepare('SELECT * FROM ticket_panel_posts WHERE guild_id=? AND message_id=? AND channel_id=? AND panel_id=? AND revision=?')
       .get(guild.id, i.message?.id || '', i.channelId, row.panel_id, revision);
     if (!post || i.message?.author?.id !== c.client.user.id) fail('Use a published ticket panel from this bot.');
-    await routing(guild, row);
     const questions = JSON.parse(row.questions);
-    if (!questions.length) { await i.deferReply({ flags: MessageFlags.Ephemeral }); await open(i, c, row, []); }
+    if (!questions.length) {
+      await i.deferReply({ flags: MessageFlags.Ephemeral });
+      await sourceAccess(i, c, await currentMember(i, c));
+      await routing(guild, row);
+      await open(i, c, row, []);
+    }
     else {
       if (db.prepare('SELECT COUNT(*) AS n FROM ticket_panel_forms').get().n >= 500) fail('Too many ticket forms are open. Try again shortly.');
       const nonce = randomBytes(24).toString('base64url');
@@ -189,6 +191,8 @@ async function component(i, c) {
       catch (error) { db.prepare('DELETE FROM ticket_panel_forms WHERE nonce=?').run(nonce); throw error; }
     }
   } else if (parts[2] === 'submit' && parts.length === 4) {
+    await i.deferReply({ flags: MessageFlags.Ephemeral });
+    await sourceAccess(i, c, await currentMember(i, c));
     const form = db.prepare('DELETE FROM ticket_panel_forms WHERE nonce=? AND guild_id=? AND owner_id=? RETURNING *').get(parts[3], guild.id, i.user.id);
     if (!form || form.channel_id !== i.channelId || form.expires_at <= Date.now()) fail('This ticket form expired. Open the panel again.');
     const row = panel(c, guild.id, form.panel_id, form.revision);
@@ -199,7 +203,6 @@ async function component(i, c) {
       if (typeof value !== 'string' || !value.trim() || value.length > 1000) fail('Each ticket answer must contain 1 to 1000 characters.');
       return { label, value: value.trim() };
     });
-    await i.deferReply({ flags: MessageFlags.Ephemeral });
     await open(i, c, row, answers);
   } else fail('Invalid ticket panel control.');
   return true;

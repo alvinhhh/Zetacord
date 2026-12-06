@@ -129,7 +129,7 @@ async function handleMessage(message, context) {
 }
 async function component(i,c) {
   if (i.customId !== 'help:section' || !i.isStringSelectMenu()) return false;
-  await i.reply({...help(i.guild,c,i.values[0],aliases),flags:MessageFlags.Ephemeral});
+  await i.reply({...help(i.guild,c,i.values[0],aliases,true),flags:MessageFlags.Ephemeral});
   return true;
 }
 module.exports = { commands, handleMessage, aliases, component };

@@ -23,20 +23,23 @@ function cookies(req) {
   return result;
 }
 const cookie = (name, value, age) => `${name}=${value}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${age}`;
+class DashboardSettingsError extends Error {
+  constructor(message) { super(message); this.startupMessage='Dashboard unavailable. '+message; }
+}
 function options(config, env) {
   if (!env.DISCORD_DASHBOARD_ORIGIN) return null;
   let origin;
-  try { origin = new URL(env.DISCORD_DASHBOARD_ORIGIN); } catch { throw new Error('Set DISCORD_DASHBOARD_ORIGIN to an HTTPS origin.'); }
+  try { origin = new URL(env.DISCORD_DASHBOARD_ORIGIN); } catch { throw new DashboardSettingsError('Set DISCORD_DASHBOARD_ORIGIN to an HTTPS origin.'); }
   if (origin.protocol !== 'https:' || origin.username || origin.password || origin.pathname !== '/' || origin.search || origin.hash) {
-    throw new Error('DISCORD_DASHBOARD_ORIGIN must be an HTTPS origin without a path, credentials, query or fragment.');
+    throw new DashboardSettingsError('DISCORD_DASHBOARD_ORIGIN must be an HTTPS origin without a path, credentials, query or fragment.');
   }
   const host = env.DISCORD_DASHBOARD_HOST || '127.0.0.1';
   const port = Number(env.DISCORD_DASHBOARD_PORT || 3838);
-  if (!['127.0.0.1', '::1'].includes(host)) throw new Error('The dashboard must listen on 127.0.0.1 or ::1.');
-  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid dashboard port.');
+  if (!['127.0.0.1', '::1'].includes(host)) throw new DashboardSettingsError('The dashboard must listen on 127.0.0.1 or ::1.');
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new DashboardSettingsError('Invalid dashboard port.');
   const clientId = config.client.applicationId || env.DISCORD_APPLICATION_ID;
   if (!clientId || !env.DISCORD_DASHBOARD_CLIENT_SECRET || !config.server.id) {
-    throw new Error('Configure DISCORD_APPLICATION_ID, DISCORD_DASHBOARD_CLIENT_SECRET and DISCORD_GUILD_ID for the dashboard.');
+    throw new DashboardSettingsError('Configure DISCORD_APPLICATION_ID, DISCORD_DASHBOARD_CLIENT_SECRET and DISCORD_GUILD_ID for the dashboard.');
   }
   return { origin: origin.origin, authority: origin.host, host, port, clientId, secret: env.DISCORD_DASHBOARD_CLIENT_SECRET, guildId: config.server.id };
 }
@@ -208,7 +211,11 @@ function createDashboard({ client, config, db, env = process.env, fetchImpl = gl
 }
 async function ready(client, context) {
   const dashboard = createDashboard({ client, config: context.config, db: context.db });
-  await dashboard.start();
+  try { await dashboard.start(); }
+  catch(error) {
+    if(error.code==='EADDRINUSE') throw new DashboardSettingsError('Choose an unused DISCORD_DASHBOARD_PORT.');
+    throw new DashboardSettingsError('Check the dashboard bind address and port.');
+  }
   return dashboard;
 }
 module.exports = { commands: [], init: engagement.init, ready, createDashboard };

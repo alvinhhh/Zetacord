@@ -151,9 +151,10 @@ async function tick(client, c, now) {
     .prepare('SELECT user FROM birthdays WHERE guild=? AND month=? AND day=? AND announced IS NOT ? LIMIT 20')
     .all(g, d.getUTCMonth() + 1, d.getUTCDate(), year);
   for (const { user } of due) {
-    try { await target.guild.members.fetch({user,force:true}); }
-    catch (error) {
-      if (error.code===10007) c.db.prepare('DELETE FROM birthdays WHERE guild=? AND user=?').run(g,user);
+    try {
+      await target.guild.members.fetch({ user, force: true });
+    } catch (error) {
+      if (error.code === 10007) c.db.prepare('DELETE FROM birthdays WHERE guild=? AND user=?').run(g, user);
       continue;
     }
     if (

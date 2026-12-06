@@ -55,6 +55,8 @@ Voice minutes count time connected to public voice/stage channels with no view/c
 
 Daily aggregates persist for 90 days; lifetime totals remain until administrator database cleanup. No message text or per-member activity leaderboard is retained. Active voice sessions temporarily retain member/channel IDs. Milestones use public destinations and recheck access, suppress mentions and retry failed delivery at most once per ten minutes. A threshold already reached posts on the next maintenance tick. Updating an existing threshold does not reset its announced state; removing/recreating it does. A crash during send may duplicate an announcement. No channel-renaming counters, temporary voice channels or starboard are implemented here; those remain in member-tools.
 
+`/servermanage activity format:chart` renders the selected UTC series as a downloadable PNG. The text format lists daily values.
+
 ## Integration
 
 Add `require('./server-management')` to the catalog. The feature exports `commands`, `init`, `ready`, `memberAdd`, `memberRemove`, `message`, `reaction`, `reactionRemove`, `component`, `voiceStateUpdate`, `tick`, and the additional hooks below. Each command uses `{ data, execute(interaction, context) }`. `component` returns false for unrelated controls; `reaction`/`reactionRemove` return false for unrelated panels/emojis.

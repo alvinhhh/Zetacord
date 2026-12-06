@@ -14,6 +14,7 @@ const custom = require('./collection/custom');
 function init(db) {
   custom.init(db);
   db.exec(`CREATE TABLE IF NOT EXISTS cards (guild TEXT,id TEXT,name TEXT,series TEXT,pool TEXT,PRIMARY KEY(guild,id));
+    CREATE TABLE IF NOT EXISTS card_artwork(guild TEXT,card TEXT,format TEXT,image BLOB NOT NULL,PRIMARY KEY(guild,card));
     CREATE TABLE IF NOT EXISTS card_owners (guild TEXT,card TEXT,user TEXT,PRIMARY KEY(guild,card));
     CREATE TABLE IF NOT EXISTS card_wishes (guild TEXT,user TEXT,card TEXT,PRIMARY KEY(guild,user,card));
     CREATE TABLE IF NOT EXISTS card_players (guild TEXT,user TEXT,rolls INTEGER DEFAULT 0,reset INTEGER DEFAULT 0,claim_at INTEGER DEFAULT 0,gems INTEGER DEFAULT 0,PRIMARY KEY(guild,user));
@@ -88,6 +89,15 @@ options
 options.addSubcommand((s) =>
   s.setName('upgrade').setDescription('Spend 20 gems for one extra roll per hour, up to five upgrades'),
 );
+options.addSubcommand((s) =>
+  s
+    .setName('artwork')
+    .setDescription('Set or remove server artwork on a character (Manage Server)')
+    .addStringOption((o) => o.setName('id').setDescription('Character ID').setRequired(true).setMaxLength(32))
+    .addAttachmentOption((o) =>
+      o.setName('image').setDescription('Image up to 1 MiB. Omit to remove artwork.'),
+    ),
+);
 custom.register(options);
 function rollLimit(db, guild, user) {
   const upgrade = db
@@ -147,13 +157,14 @@ function roll(i, c, now) {
   const limit = rollLimit(db, g, u);
   if (rolls >= limit) fail(`More rolls <t:${Math.ceil(p.reset / 1000)}:R>.`);
   const reset = p.reset > now ? p.reset : now + 3600000;
-  const poolCards = db
-    .prepare(
-      "SELECT * FROM cards WHERE guild IN ('',?) AND (? IS NULL OR pool=?) AND series NOT IN (SELECT series FROM card_series_filter WHERE guild=? AND user=?) ORDER BY id",
-    )
-    .all(g, pool, pool, g, u);
-  if (!poolCards.length) fail('All series in this pool are hidden. Restore one with /collection series.');
-  const picked = poolCards[randomInt(poolCards.length)];
+  const filter =
+    " FROM cards WHERE guild IN ('',?) AND (? IS NULL OR pool=?) AND series NOT IN (SELECT series FROM card_series_filter WHERE guild=? AND user=?)";
+  const args = [g, pool, pool, g, u];
+  const count = db.prepare('SELECT COUNT(*) AS n' + filter).get(...args).n;
+  if (!count) fail('All series in this pool are hidden. Restore one with /collection series.');
+  const picked = db
+    .prepare('SELECT *' + filter + ' ORDER BY id LIMIT 1 OFFSET ?')
+    .get(...args, randomInt(count));
   db.prepare('UPDATE card_players SET rolls=?,reset=? WHERE guild=? AND user=?').run(rolls + 1, reset, g, u);
   const owned = owner(db, g, picked.id);
   const embed = new EmbedBuilder()
@@ -162,14 +173,16 @@ function roll(i, c, now) {
     .setDescription(picked.series)
     .addFields({ name: 'Collection', value: owned ? `<@${owned}>` : 'Available to claim' })
     .setFooter({ text: `${picked.id} · ${limit - 1 - rolls} rolls left` });
+  const files = withArtwork(db, g, picked.id, embed);
   if (owned === u) {
     custom.duplicate(db, g, u, picked.id);
     embed.addFields({ name: 'Duplicate', value: 'You earned one character key and one gem.' });
   }
-  if (owned) return { embeds: [embed] };
+  if (owned) return { embeds: [embed], files };
   offer(db, i, 'claim', picked.id, null, null, now + 120000);
   return {
     embeds: [embed],
+    files,
     components: [new ActionRowBuilder().addComponents(button('collect:claim:' + i.id, 'Claim'))],
   };
 }
@@ -181,7 +194,11 @@ function respond(i, c) {
     now = Date.now();
   if (a === 'roll') return roll(i, c, now);
   const result = custom.extra(i, c, a, now);
-  if (result) return result;
+  if (result) {
+    if (a === 'detail')
+      result.files = withArtwork(db, g, i.options.getString('id', true).toLowerCase(), result.embeds[0]);
+    return result;
+  }
   const id = i.options.getString('id')?.toLowerCase();
   if (a === 'add') {
     if (!i.memberPermissions.has(P.ManageGuild)) fail('Manage Server is required.');
@@ -264,6 +281,7 @@ function respond(i, c) {
     db.prepare('INSERT INTO card_wishes VALUES(?,?,?)').run(g, u, id);
     return quote('Added to wishlist.');
   }
+  if (a !== 'release') fail('Unknown collection action.');
   if (owner(db, g, id) !== u) fail('You do not own this character.');
   db.prepare('DELETE FROM card_owners WHERE guild=? AND card=? AND user=?').run(g, id, u);
   db.prepare('UPDATE card_players SET gems=gems+10 WHERE guild=? AND user=?').run(g, u);
@@ -299,6 +317,38 @@ async function component(i, c) {
   await i.update({ content, components: [], allowedMentions: { parse: [] } });
   return true;
 }
+function withArtwork(db, g, id, embed) {
+  const row = db.prepare('SELECT format,image FROM card_artwork WHERE guild=? AND card=?').get(g, id);
+  if (!row) return [];
+  const name = 'character.' + row.format;
+  embed.setImage('attachment://' + name);
+  return [{ attachment: Buffer.from(row.image), name }];
+}
+async function artwork(i, c) {
+  if (!i.memberPermissions.has(P.ManageGuild)) fail('Manage Server is required.');
+  const id = i.options.getString('id', true).toLowerCase(),
+    db = c.db,
+    g = i.guildId;
+  if (!card(db, g, id)) fail('Unknown character.');
+  await i.deferReply({ flags: MessageFlags.Ephemeral });
+  const file = i.options.getAttachment('image');
+  if (!file) {
+    db.prepare('DELETE FROM card_artwork WHERE guild=? AND card=?').run(g, id);
+    return i.editReply('Character artwork removed.');
+  }
+  const { bytes, format } = await require('./attachments').readImage(file, 1);
+  atomic(db, () => {
+    const used = db
+      .prepare('SELECT COALESCE(SUM(length(image)),0) AS n FROM card_artwork WHERE guild=? AND card<>?')
+      .get(g, id).n;
+    if (used + bytes.length > 50 * 1024 * 1024)
+      fail('This server’s character artwork exceeds 50 MiB. Remove an image first.');
+    db.prepare(
+      'INSERT INTO card_artwork VALUES(?,?,?,?) ON CONFLICT(guild,card) DO UPDATE SET format=excluded.format,image=excluded.image',
+    ).run(g, id, format, bytes);
+  });
+  return i.editReply('Character artwork saved.');
+}
 module.exports = {
   init,
   component,
@@ -308,6 +358,7 @@ module.exports = {
     {
       data: options,
       async execute(i, c) {
+        if (i.options.getSubcommand() === 'artwork') return artwork(i, c);
         const result = atomic(c.db, () => respond(i, c));
         await i.reply(result);
       },

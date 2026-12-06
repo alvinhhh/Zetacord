@@ -52,7 +52,7 @@ for (const [name, description] of Object.entries(labels))
                   ? 'Page'
                   : 'Queue position',
           )
-          .setRequired(name !== 'queue')
+          .setRequired(!['queue', 'volume'].includes(name))
           .setMinValue(['volume', 'seek'].includes(name) ? 0 : 1),
       );
     if (name === 'move')
@@ -161,14 +161,18 @@ async function ready(client, c) {
   };
   client.on('raw', raw);
   managers.set(client, manager);
-  await manager.init({ id: client.user.id, username: client.user.username });
-  return {
-    stop() {
-      client.off('raw', raw);
-      managers.delete(client);
-      manager.nodeManager.disconnectAll(true, true).catch(() => {});
-    },
-  };
+  async function stop() {
+    client.off('raw', raw);
+    managers.delete(client);
+    await manager.nodeManager.disconnectAll(true, true).catch(() => {});
+  }
+  try {
+    await manager.init({ id: client.user.id, username: client.user.username });
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+  return { stop };
 }
 const mediaHosts = new Set([
   'youtube.com',
@@ -211,7 +215,8 @@ function queryFor(input, library = {}, search = 'scsearch') {
       fail('Use an HTTPS link from a supported music provider.');
     return { query: url.href };
   }
-  if (!['scsearch', 'ytsearch', 'ytmsearch', 'spsearch'].includes(search)) fail('Configure a supported music search source.');
+  if (!['scsearch', 'ytsearch', 'ytmsearch', 'spsearch'].includes(search))
+    fail('Configure a supported music search source.');
   return { query: value, source: search };
 }
 const locks = new Set();
@@ -285,7 +290,10 @@ async function act(i, c, action, args) {
     t = queue.current;
   if (action === 'join') return `Joined <#${voice.id}>.`;
   if (action === 'play' || action === 'playtop') {
-    const result = await p.search(queryFor(args.query, library, c.config.integrations?.musicSearch), requester);
+    const result = await p.search(
+      queryFor(args.query, library, c.config.integrations?.musicSearch),
+      requester,
+    );
     if (result.loadType === 'error')
       fail('The music provider could not load this track. Try a library track or another provider.');
     if (!result.tracks.length) return 'No tracks found.';
@@ -299,6 +307,7 @@ async function act(i, c, action, args) {
     return t
       ? `${trackName(t)} · ${Math.floor(p.position / 1000)}s · volume ${p.volume}%`
       : 'Nothing is playing.';
+  if (action === 'volume' && args.number == null) return 'Volume · ' + p.volume + '%';
   if (action === 'queue') {
     const page = args.number ?? 1;
     if (!Number.isInteger(page) || page < 1) fail('Enter a positive page number.');
@@ -490,7 +499,17 @@ const command = {
     await i.editReply({ content: result, allowedMentions: { parse: [] } });
   },
 };
-const aliases = { p: 'play', np: 'now', q: 'queue', dc: 'leave', disconnect: 'leave', stop: 'leave' };
+const aliases = {
+  p: 'play',
+  np: 'now',
+  q: 'queue',
+  dc: 'leave',
+  disconnect: 'leave',
+  stop: 'leave',
+  loopqueue: 'loop',
+  replay: 'seek',
+  pt: 'playtop',
+};
 const standalone = new Set([
   'play',
   'playtop',
@@ -515,6 +534,8 @@ async function message(m, c) {
   let action = words.shift().toLowerCase();
   if (action === 'music') action = (words.shift() || 'now').toLowerCase();
   else if (!standalone.has(action)) return false;
+  if (action === 'loopqueue') words.splice(0, words.length, 'queue');
+  if (action === 'replay') words.splice(0, words.length, '0');
   action = Object.hasOwn(aliases, action) ? aliases[action] : action;
   if (!Object.hasOwn(labels, action)) return false;
   let content;
