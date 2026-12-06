@@ -5,6 +5,7 @@ const { SlashCommandBuilder, ChannelType, MessageFlags,
   AutoModerationRuleTriggerType: Trigger, AutoModerationRuleEventType: Event,
   AutoModerationActionType: Action } = require('discord.js');
 const { store } = require('./store');
+const { privateFeed } = require('../escalation');
 const { P, fail, home, admin, bot, target, name, template, csv, ids, respond } = require('./safety');
 
 const commands = [];
@@ -25,8 +26,8 @@ function command(key, description, permission, build, execute) {
   build(data);
   commands.push({ data, async execute(i, context) {
     if (!home(i.guild, context)) fail('Use this command in the configured server.');
-    if (permission) await admin(i, context, permission);
     await i.deferReply({ flags: MessageFlags.Ephemeral });
+    if (permission) await admin(i, context, permission);
     await execute(i, context);
   } });
 }
@@ -73,6 +74,8 @@ command('automod', 'Manage native Discord AutoMod rules', P.ManageGuild, d => {
     if (kind === 'mentions') integer(x, 'limit', 'Maximum unique mentions per message', 1, 50);
     if (kind !== 'mentions') str(x, 'allow', 'Exempt words, comma separated', false);
     exemptionFields(x);
+    str(x, 'feedback', 'Explanation sent to the member whose message was blocked', false, 150);
+    x.addChannelOption(o => o.setName('alerts').setDescription('Send violations to this private staff text channel').addChannelTypes(ChannelType.GuildText));
   });
   sub(d, 'list', 'List native Discord rules');
   sub(d, 'enable', 'Enable or disable a Discord rule', x => {
@@ -104,10 +107,19 @@ command('automod', 'Manage native Discord AutoMod rules', P.ManageGuild, d => {
       : { mentionTotalLimit: n(i, 'limit'), mentionRaidProtectionEnabled: true };
   if (action === 'keyword' && !meta.keywordFilter.length) fail('Enter at least one keyword.');
   const except = await exemptions(i);
-  await admin(i, context);
+  const creator = await admin(i, context);
+  const block = { type: Action.BlockMessage };
+  const feedback = s(i, 'feedback');
+  if (feedback) block.metadata = { customMessage: feedback };
+  const actions = [block];
+  const destination = i.options.getChannel('alerts');
+  if (destination) {
+    const feed = await privateFeed(i.guild, destination.id, await bot(i.guild), creator);
+    actions.push({ type: Action.SendAlertMessage, metadata: { channel: feed.id } });
+  }
   const rule = await manager.create({ name: s(i, 'name'), eventType: Event.MessageSend,
     triggerType: { keyword: Trigger.Keyword, preset: Trigger.KeywordPreset, mentions: Trigger.MentionSpam }[action],
-    triggerMetadata: meta, actions: [{ type: Action.BlockMessage }], enabled: true, ...except, reason: reason(i) });
+    triggerMetadata: meta, actions, enabled: true, ...except, reason: reason(i) });
   return respond(i, `Discord AutoMod rule created: ${rule.id}.`);
 });
 

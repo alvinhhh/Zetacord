@@ -19,7 +19,7 @@ function fixture(t, path = ':memory:') {
   const events = [], values = {};
   const guild = { id: ids.guild, name: 'Example', memberCount: 12, ownerId: '100000000000000099' };
   const member = (id, permissions) => ({ id, guild, user: { id, username: 'Member', bot: false, createdTimestamp: Date.now() - 3600000 },
-    permissions, roles: { cache: new Collection() }, kickable: true, async kick(reason) { events.push(['kick', id, reason]); } });
+    permissions, roles: { cache: new Collection(), highest: {position:id===ids.user?1:5,comparePositionTo(other){return this.position-other.position;}} }, kickable: true, async kick(reason) { events.push(['kick', id, reason]); } });
   const actor = member(ids.actor, all()), caller = member(ids.user, new PermissionsBitField([P.ViewChannel, P.SendMessages])), me = member(ids.bot, all());
   me.user.bot = true;
   const members = new Map([[ids.actor, actor], [ids.user, caller], [ids.bot, me]]);
@@ -117,6 +117,24 @@ test('native AutoMod keyword, preset and mention rules use correct Discord paylo
   assert.deepEqual(f.events.filter(e => e[0] === 'automod-create').at(-1)[1].triggerMetadata.presets, [1, 2, 3]);
   f.values.sub = 'mentions'; f.values.limit = 5; await run(f, 'automod');
   assert.deepEqual(f.events.filter(e => e[0] === 'automod-create').at(-1)[1].triggerMetadata, { mentionTotalLimit: 5, mentionRaidProtectionEnabled: true });
+});
+
+test('native AutoMod combines member feedback with a private staff alert', async t => {
+  const f = fixture(t);
+  const everyone = { id: f.guild.id, permissions: new PermissionsBitField() };
+  f.guild.roles.fetch = async () => new Collection([[everyone.id, everyone]]);
+  f.current.permissionOverwrites = { cache: new Collection() };
+  Object.assign(f.values, { sub: 'keyword', name: 'Links', keywords: 'blocked.example',
+    feedback: 'Use the links channel.', alerts: f.current });
+  await assert.rejects(run(f, 'automod'), /hidden from @everyone/);
+  assert.equal(f.rules.size, 0);
+
+  f.current.permissionsFor = who => who.id === everyone.id ? new PermissionsBitField() : all();
+  await run(f, 'automod');
+  assert.deepEqual(f.rules.get(ids.rule).actions, [
+    { type: 1, metadata: { customMessage: 'Use the links channel.' } },
+    { type: 2, metadata: { channel: f.current.id } },
+  ]);
 });
 
 test('native AutoMod can toggle, replace exemptions, list and remove rules', async t => {
@@ -309,4 +327,13 @@ test('rule count and invalid literal filters are bounded', async t => {
   f.put('tag', 'tag1', f.response({ template: 'updated' })); assert.equal(store(f.db).list(ids.guild, 'tag').length, 100);
   Object.assign(f.values, { name: 'clean', channel: f.current, filter: 'contains' });
   await assert.rejects(run(f, 'autodelete'), /requires text/);
+});
+
+test('an age-rule owner cannot kick a member above their own role',async t=>{
+  const f=fixture(t);
+  f.put('joinpolicy','age',{minimumAge:48*3600000,action:'kick',channel:f.current.id});
+  f.caller.roles.highest.position=8;
+  f.me.roles.highest.position=20;
+  assert.equal(await automation.memberAdd(f.caller,f.context),false);
+  assert.ok(!f.events.some(e=>e[0]==='kick'));
 });

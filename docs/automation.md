@@ -84,7 +84,7 @@ node --test test/automation.test.js
 
 Tests cover slash schemas, authorization, native AutoMod request construction, response restrictions, template safety, deletion boundaries, reopening persisted state, scheduler overlap, job replacement and age-policy hierarchy. Discord HTTP methods are mocked; passing tests do not establish live server permissions, privileged intent availability, API acceptance or delivery. Message Content and Guild Members intents must be enabled where required by Discord. The bot must be running for local automation.
 
-This module implements the feature families above. It does not provide full Dyno/MEE6 parity, dashboards, visual workflow builders, regex autoresponders, script templates, role-changing templates, ban policies, delayed live deletion, calendar/cron scheduling, timezone schedules, external feeds, or a historical purge crawler. Native AutoMod actions created here block messages; alerts and automatic timeouts are not configured by these commands. Keyword and preset contents are recreated by removing and creating a rule; only enabled state and exemptions are editable here. Discord's own native rule quotas and API limits apply.
+Native AutoMod actions block messages and support custom member feedback and an optional private staff alert destination. Use `/escalation` for repeated violations. You can edit enabled state and exemptions. To change the keyword or preset list, replace the rule. Discord applies its native rule quotas.
 
 ## Feature references
 

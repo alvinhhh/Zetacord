@@ -3,6 +3,7 @@
 const { store } = require('./store');
 const { P, fail, home, has, fresh, operator, bot, target, noMentions, render, matches } = require('./safety');
 const { reserved } = require('./prefix');
+const { assertTarget } = require('../moderation/core');
 const ticking = new WeakSet();
 
 async function sendResponse(row, m, context, args = '', now = Date.now()) {
@@ -86,8 +87,10 @@ async function memberAdd(member, context) {
       if (!has(current, P.ManageGuild) && current.id !== member.guild.ownerId && db.current(row)) {
         let kicked = false;
         if (row.data.action === 'kick') {
-          await operator(member.guild, row.actor_id, P.KickMembers);
-          if (!has(await bot(member.guild), P.KickMembers) || !current.kickable) fail('The bot cannot kick this member. Check Kick Members and role hierarchy.');
+          const moderator=await operator(member.guild,row.actor_id,P.KickMembers);
+          const me=await bot(member.guild);
+          assertTarget(member.guild,moderator,me,current);
+          if (!has(me, P.KickMembers) || !current.kickable) fail('The bot cannot kick this member. Check Kick Members and role hierarchy.');
           if (!db.current(row)) return false;
           await current.kick(`Account is younger than ${row.data.minimumAge / 3600000} hours`);
           kicked = true;

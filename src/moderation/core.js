@@ -2,7 +2,13 @@
 
 const { PermissionFlagsBits: P } = require('discord.js');
 
-class ModerationError extends Error {}
+class ModerationError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'ModerationError';
+    this.expose = true;
+  }
+}
 
 const MAX_TIMEOUT = 28 * 24 * 60 * 60 * 1000;
 const MAX_ROLE_MUTE = 365 * 24 * 60 * 60 * 1000;
