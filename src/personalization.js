@@ -1,4 +1,4 @@
-const { createCanvas } = require('@napi-rs/canvas');
+const { surface, png } = require('./drawing');
 const { SlashCommandBuilder, PermissionFlagsBits, MessageFlags, GatewayIntentBits } = require('discord.js');
 const { fail, permitted } = require('./administration/common');
 const { rank, progress } = require('./engagement/store');
@@ -83,7 +83,7 @@ function label(ctx, value, x, center, width, height, size, minimum, weight = 'bo
 }
 
 function cardBase(style, height) {
-  const canvas = createCanvas(800, height);
+  const canvas = surface(800, height);
   const ctx = canvas.getContext('2d');
   const ink = contrast(style.background);
   const lights = [luminance(style.background), luminance(style.accent)].sort((a, b) => a - b);
@@ -128,7 +128,7 @@ function renderCard(name, data, style = defaults) {
     ctx.clip();
     rounded(ctx, 38, 204, Math.max(1, Math.round(724 * fraction)), 18, accent);
   }
-  return canvas.toBuffer('image/png');
+  return png(canvas);
 }
 
 const rankcard = new SlashCommandBuilder()
@@ -241,7 +241,7 @@ function welcomeCard(db, member) {
   const count = Number(member.guild.memberCount);
   label(ctx, Number.isSafeInteger(count) && count > 0 ? `Member #${number(count)}` : 'New member', 85, 192, 650, 30, 23, 18, 'normal');
   return {
-    attachment: canvas.toBuffer('image/png'),
+    attachment: png(canvas),
     name: 'welcome.png',
     description: member.displayName + ' joined ' + member.guild.name,
   };

@@ -3,7 +3,7 @@
 const { createHash, randomInt } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { createCanvas, PngFilter } = require('@napi-rs/canvas');
+const { surface, png } = require('../drawing');
 const {
   ActionRowBuilder,
   ButtonBuilder,
@@ -20,13 +20,12 @@ const {
 const { fail } = require('../administration/common');
 const economy = require('../engagement/store');
 
-const VALID_WORDS = new Set(
-  fs
-    .readFileSync(path.join(__dirname, 'wordle-words.txt'), 'utf8')
-    .trim()
-    .split(/\r?\n/)
-    .filter(Boolean),
-);
+let dictionary;
+function validWord(guess) {
+  dictionary ??= new Set(fs.readFileSync(path.join(__dirname, 'wordle-words.txt'), 'utf8')
+    .trim().split(/\r?\n/).filter(Boolean));
+  return dictionary.has(guess);
+}
 
 const TARGETS = [
   'about', 'above', 'actor', 'acute', 'admit', 'adopt', 'adult', 'after', 'again', 'agent',
@@ -356,8 +355,13 @@ function tile(ctx, x, y, width, height, state, letter, active = false) {
   ctx.fillText(letter, x + width / 2, y + height / 2 + 1);
 }
 
+// Empty boards are identical for every player, independent of the answer.
+// Cache two titles for daily and practice. Never retain a player's guesses.
+const openings = new Map();
 function renderBoard(guesses, answer, title = 'Zetacord Wordle') {
-  const canvas = createCanvas(460, 560);
+  const opening = !guesses.length && typeof answer === 'string' && typeof title === 'string' && title.length <= 80;
+  if (opening && openings.has(title)) return Buffer.from(openings.get(title));
+  const canvas = surface(460, 560);
   const ctx = canvas.getContext('2d');
   ctx.fillStyle = COLORS.bg;
   ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -391,7 +395,12 @@ function renderBoard(guesses, answer, title = 'Zetacord Wordle') {
       tile(ctx, left + col * 43, 423 + row * 42, 39, 36, keyState[letter] || 'keyUnused', letter);
     }
   }
-  return canvas.toBuffer('image/png', { compressionLevel: 1, filters: PngFilter.None });
+  const image = png(canvas, !opening);
+  if (opening) {
+    if (openings.size >= 2) openings.delete(openings.keys().next().value);
+    openings.set(title, Buffer.from(image));
+  }
+  return image;
 }
 
 function getOrCreateGame(db, guildId, userId, mode = 'daily', now = new Date(), resetRandom = false) {
@@ -434,7 +443,7 @@ function prevDayKeyFor(date = new Date()) {
 
 function submitWord(db, guildId, userId, rawWord, mode = 'daily', now = new Date(), expectedKey = null) {
   const guess = String(rawWord || '').trim().toLowerCase();
-  if (!/^[a-z]{5}$/.test(guess) || !VALID_WORDS.has(guess)) {
+  if (!/^[a-z]{5}$/.test(guess) || !validWord(guess)) {
     fail('Enter a valid 5-letter English word.');
   }
 

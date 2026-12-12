@@ -1,7 +1,7 @@
 'use strict';
 
 const { randomBytes, randomInt } = require('node:crypto');
-const { createCanvas, PngFilter } = require('@napi-rs/canvas');
+const { surface, png } = require('../drawing');
 const {
   ActionRowBuilder,
   ButtonBuilder,
@@ -46,6 +46,7 @@ function init(db) {
       state TEXT NOT NULL,
       updated_at INTEGER NOT NULL
     ) STRICT;
+    CREATE INDEX IF NOT EXISTS poker_live_matches ON poker_tables(guild_id,updated_at DESC) WHERE status IN ('lobby','active');
     CREATE TABLE IF NOT EXISTS boardgame_claims (
       guild_id TEXT NOT NULL,
       user_id TEXT NOT NULL,
@@ -202,7 +203,7 @@ function handLabel(hole, community) {
 function renderPokerTable(state) {
   const width = 812;
   const height = 228 + Math.max(2, state.players.length) * 54;
-  const canvas = createCanvas(width, height);
+  const canvas = surface(width, height);
   const ctx = canvas.getContext('2d');
   const pot = state.players.reduce((s, p) => s + p.committed, 0);
   const showdown = state.phase === 'showdown';
@@ -275,7 +276,7 @@ function renderPokerTable(state) {
       badge(566, y + 8, 198, status, active ? '#ffdb87' : '#143d3e', active ? '#142c2c' : ink);
     }
   });
-  return canvas.toBuffer('image/png', { compressionLevel: 1, filters: PngFilter.None });
+  return png(canvas, true);
 }
 
 function adjustCoins(db, guildId, userId, delta) {

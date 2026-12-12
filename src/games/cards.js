@@ -1,7 +1,7 @@
 'use strict';
 
 const { randomBytes, randomInt } = require('node:crypto');
-const { createCanvas, PngFilter } = require('@napi-rs/canvas');
+const { surface, png } = require('../drawing');
 const {
   ActionRowBuilder,
   ButtonBuilder,
@@ -34,6 +34,7 @@ function init(db) {
       state TEXT NOT NULL,
       updated_at INTEGER NOT NULL
     ) STRICT;
+    CREATE INDEX IF NOT EXISTS cards_live_matches ON card_tables(guild_id,updated_at DESC) WHERE status IN ('lobby','active');
     CREATE TABLE IF NOT EXISTS boardgame_claims (
       guild_id TEXT NOT NULL,
       user_id TEXT NOT NULL,
@@ -209,7 +210,7 @@ function handTotal(cards) {
 
 function renderBlackjackTable(state) {
   const width = 780;
-  const canvas = createCanvas(width, 28 + (state.players.length + 1) * 118);
+  const canvas = surface(width, 28 + (state.players.length + 1) * 118);
   const ctx = canvas.getContext('2d');
   const felt = ctx.createLinearGradient(0, 0, width, canvas.height);
   felt.addColorStop(0, '#106756');
@@ -253,7 +254,7 @@ function renderBlackjackTable(state) {
     const status = active ? 'TO PLAY' : p.outcome || (p.status === 'playing' ? 'WAITING' : p.status.toUpperCase());
     row(index + 1, p.name, p.hand, handTotal(p.hand), status, p.bet, active);
   });
-  return canvas.toBuffer('image/png', { compressionLevel: 1, filters: PngFilter.None });
+  return png(canvas, true);
 }
 
 function advanceBlackjack(db, match, state) {
@@ -408,7 +409,7 @@ function drawDirection(ctx, x, y, clockwise) {
 }
 
 function renderUnoTable(state) {
-  const canvas = createCanvas(690, Math.max(326, 102 + state.players.length * 49));
+  const canvas = surface(690, Math.max(326, 102 + state.players.length * 49));
   const ctx = canvas.getContext('2d');
   const color = UNO_HEX[state.activeColor] || UNO_HEX.wild;
   const background = ctx.createLinearGradient(0, 0, 460, canvas.height);
@@ -477,7 +478,7 @@ function renderUnoTable(state) {
     ctx.fillStyle = p.hand.length === 1 ? '#31250a' : '#e1ecfc';
     ctx.fillText(p.hand.length === 1 ? '1 · UNO!' : `${p.hand.length} cards`, 590, row + 22);
   });
-  return canvas.toBuffer('image/png', { compressionLevel: 1, filters: PngFilter.None });
+  return png(canvas, true);
 }
 
 function unoPayload(match, state) {

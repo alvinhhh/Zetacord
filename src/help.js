@@ -69,7 +69,34 @@ function select(id, placeholder, options) {
   return new ActionRowBuilder().addComponents(menu);
 }
 
+// A guide page has no viewer-specific data. Keep only known pages from
+// the static catalog and give each reply independent Discord builders.
+const guides = new WeakMap();
 function help(guild, context, query = '', classic = aliases, sectionOnly = false) {
+  if (classic !== aliases || query.length > 100 || context.commands !== require('./catalog').commands)
+    return buildPage(guild, context, query, classic, sectionOnly);
+  const { prefix, color } = context.config.client;
+  const signature = JSON.stringify([guild.id, guild.name, guild.iconURL?.(), prefix, color]);
+  let guide = guides.get(context.commands);
+  if (guide?.signature !== signature)
+    guides.set(context.commands, guide = { signature, pages: new Map() });
+  const key = (sectionOnly ? 'section:' : 'command:') + query;
+  const cached = guide.pages.get(key);
+  if (cached) {
+    const page = JSON.parse(cached);
+    page.embeds = page.embeds.map(data => new EmbedBuilder(data));
+    page.components = page.components.map(data => new ActionRowBuilder(data));
+    return page;
+  }
+  const page = buildPage(guild, context, query, classic, sectionOnly);
+  if (page.embeds) {
+    if (guide.pages.size >= 48) guide.pages.delete(guide.pages.keys().next().value);
+    guide.pages.set(key, JSON.stringify(page));
+  }
+  return page;
+}
+
+function buildPage(guild, context, query, classic, sectionOnly) {
   const { config, commands } = context;
   const { prefix: configured, color } = config.client;
   const prefix = visiblePrefix(configured);

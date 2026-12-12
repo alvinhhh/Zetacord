@@ -1,7 +1,7 @@
 'use strict';
 
 const { randomBytes, randomInt } = require('node:crypto');
-const { createCanvas, PngFilter } = require('@napi-rs/canvas');
+const { surface, png } = require('../drawing');
 const {
   ActionRowBuilder,
   ButtonBuilder,
@@ -55,6 +55,7 @@ function init(db) {
       draws INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY(guild_id, user_id, kind)
     ) STRICT;
+    CREATE INDEX IF NOT EXISTS boardgame_live_matches ON boardgame_matches(guild_id,updated_at DESC) WHERE status='active';
     CREATE TABLE IF NOT EXISTS boardgame_claims (
       guild_id TEXT NOT NULL,
       user_id TEXT NOT NULL,
@@ -133,7 +134,7 @@ function disc(ctx, x, y, radius, fill, border, lineWidth = 2) {
 }
 
 function renderConnect4(state, p1Label, p2Label) {
-  const canvas = createCanvas(560, 500);
+  const canvas = surface(560, 500);
   const ctx = canvas.getContext('2d');
   ctx.fillStyle = '#0b1426';
   ctx.fillRect(0, 0, 560, 500);
@@ -194,7 +195,7 @@ function renderConnect4(state, p1Label, p2Label) {
       if (last) disc(ctx, x, y, 13.5, null, '#fff', 2);
     }
   }
-  return canvas.toBuffer('image/png', { compressionLevel: 1, filters: PngFilter.None });
+  return png(canvas, true);
 }
 
 function generateFleet() {
@@ -323,7 +324,7 @@ function drawGrid(ctx, ox, oy, title, fleet, shots, revealShips) {
 
 function renderBattleshipPrivate(state, player) {
   const enemy = player === 1 ? 2 : 1;
-  const canvas = createCanvas(760, 446);
+  const canvas = surface(760, 446);
   const ctx = canvas.getContext('2d');
   ctx.fillStyle = '#0b1629';
   ctx.fillRect(0, 0, 760, 446);
@@ -342,11 +343,11 @@ function renderBattleshipPrivate(state, player) {
     ctx.fillStyle = '#e3eefb';
     ctx.fillText(label, x + 28, 420);
   }
-  return canvas.toBuffer('image/png', { compressionLevel: 1, filters: PngFilter.None });
+  return png(canvas, true);
 }
 
 function renderBattleshipStatus(state, p1Label, p2Label) {
-  const canvas = createCanvas(600, 184);
+  const canvas = surface(600, 184);
   const ctx = canvas.getContext('2d');
   ctx.fillStyle = '#0b1629';
   ctx.fillRect(0, 0, 600, 184);
@@ -373,7 +374,7 @@ function renderBattleshipStatus(state, p1Label, p2Label) {
     ctx.fillStyle = '#cfdef1';
     ctx.fillText(`Hits  ${hits}   ·   Shots  ${state.shots[idx].length}`, x + 18, 139);
   }
-  return canvas.toBuffer('image/png', { compressionLevel: 1, filters: PngFilter.None });
+  return png(canvas, true);
 }
 
 function debitCoins(db, guildId, userId, amount) {

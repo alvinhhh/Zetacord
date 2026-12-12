@@ -1,4 +1,3 @@
-const { LavalinkManager } = require('lavalink-client');
 const {
   ActionRowBuilder,
   ButtonBuilder,
@@ -157,6 +156,7 @@ async function ready(client, c) {
   const url = new URL(process.env.LAVALINK_URL);
   if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password)
     throw new Error('Invalid Lavalink endpoint');
+  const { LavalinkManager } = require('lavalink-client');
   const manager = new LavalinkManager({
     nodes: [
       {

@@ -1,6 +1,5 @@
 'use strict';
 
-const { Types } = require('mongoose');
 const { ModerationError, configuredGuild } = require('./core');
 
 const LIMIT_PER_GUILD = 20;
@@ -33,6 +32,7 @@ function subjectOf(record) {
 
 function prepare(record) {
   subjectOf(record);
+  const { Types } = require('mongoose');
   const id = record._id == null ? new Types.ObjectId().toHexString() : String(record._id);
   if (!/^[a-f0-9]{24}$/i.test(id)) throw new ModerationError('The moderation case has no valid record ID.');
   return { ...record, _id: id };

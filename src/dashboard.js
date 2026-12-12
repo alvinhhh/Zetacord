@@ -1,7 +1,7 @@
 const http = require('node:http');
 const { randomBytes, createHash, timingSafeEqual } = require('node:crypto');
 const engagement = require('./engagement/store');
-const { render, stylesheet } = require('./dashboard/views');
+const { render, stylesheet, styleVersion } = require('./dashboard/views');
 
 const SESSION_COOKIE = '__Host-zetacord_session';
 const LOGIN_COOKIE = '__Host-zetacord_login';
@@ -48,6 +48,27 @@ function createDashboard({ client, config, db, env = process.env, fetchImpl = gl
   const settings = options(config, env);
   if (!settings) return { enabled: false, start: async () => {}, stop: async () => {} };
   if (!db) throw new Error('The dashboard requires the shared SQLite database.');
+  let compressedStyles;
+  function sendStyles(req, res, url) {
+    // This single public asset contains no per-request or session data.
+    const tag = `W/"${styleVersion}"`;
+    res.setHeader('Cache-Control', url.search === '?v=' + styleVersion
+      ? 'public, max-age=31536000, immutable' : 'public, max-age=0, must-revalidate');
+    res.setHeader('Vary', 'Accept-Encoding');
+    res.setHeader('ETag', tag);
+    const tags = req.headers['if-none-match']?.split(',').map(value => value.trim());
+    if (tags?.includes(tag) || tags?.includes('*')) {
+      res.writeHead(304);
+      return res.end();
+    }
+    const gzip = req.headers['accept-encoding']?.split(',').some(value =>
+      /^\s*gzip\s*(?:;\s*q=(?:1(?:\.0{0,3})?|0\.\d{0,2}[1-9]\d{0,2}))?\s*$/i.test(value));
+    if (gzip) {
+      compressedStyles ??= require('node:zlib').gzipSync(stylesheet);
+      res.setHeader('Content-Encoding', 'gzip');
+    }
+    return send(res, 200, gzip ? compressedStyles : stylesheet, 'text/css; charset=utf-8');
+  }
   const states = new Map(); const sessions = new Map();
   let loginWindow = { at: now(), count: 0 };
   const redirectUri = `${settings.origin}/oauth/callback`;
@@ -127,7 +148,7 @@ function createDashboard({ client, config, db, env = process.env, fetchImpl = gl
       const url = new URL(req.url, settings.origin);
       if (!['GET', 'POST'].includes(req.method)) { res.setHeader('Allow', 'GET, POST'); return fail(405, 'Method not allowed.'); }
       prune();
-      if (req.method === 'GET' && url.pathname === '/assets/dashboard.css') return send(res, 200, stylesheet, 'text/css; charset=utf-8');
+      if (req.method === 'GET' && url.pathname === '/assets/dashboard.css') return sendStyles(req, res, url);
       const browser = cookies(req);
       if (req.method === 'GET' && url.pathname === '/login') {
         if (now() - loginWindow.at >= 60_000) loginWindow = { at: now(), count: 0 };

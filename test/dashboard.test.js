@@ -41,8 +41,12 @@ async function fixture(t, changes = {}) {
     return new Promise((resolve, reject) => {
       const req = http.request({ host: '127.0.0.1', port: address.port, path, method,
         headers: { Host: 'control.example.test', ...(cookie ? { Cookie: cookie } : {}), ...(body !== undefined ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}), ...headers } }, res => {
-        let text = ''; res.setEncoding('utf8'); res.on('data', chunk => { text += chunk; });
-        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: text }));
+        const chunks = [];
+        res.on('data', chunk => chunks.push(chunk));
+        res.on('end', () => {
+          const bytes = Buffer.concat(chunks);
+          resolve({ status: res.statusCode, headers: res.headers, bytes, body: bytes.toString() });
+        });
       }); req.on('error', reject); req.end(body);
     });
   }
@@ -322,4 +326,24 @@ test('a stale shop removal is explained without a second receipt or false succes
   assert.match(second.body, /role="alert".*no longer in the shop/);
   assert.doesNotMatch(second.body, /role="status"/);
   assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM engagement_receipts').get().n, 1);
+});
+
+test('only the content-versioned stylesheet is immutable and compressed', async t => {
+  const f = await fixture(t);
+  const page = await f.request('/', { headers: { 'Accept-Encoding': 'gzip' } });
+  assert.equal(page.headers['cache-control'], 'no-store');
+  assert.equal(page.headers['content-encoding'], undefined);
+  const path = page.body.match(/href="(\/assets\/dashboard\.css\?v=[a-f0-9]+)"/)[1];
+  const plain = await f.request(path, { headers: { 'Accept-Encoding': 'gzip;q=0' } });
+  const zipped = await f.request(path, { headers: { 'Accept-Encoding': 'br, gzip' } });
+  assert.equal(zipped.headers['content-encoding'], 'gzip');
+  assert.match(zipped.headers['cache-control'], /immutable/);
+  assert.equal(zipped.headers.vary, 'Accept-Encoding');
+  assert.equal(plain.headers['content-encoding'], undefined);
+  assert.deepEqual(require('node:zlib').gunzipSync(zipped.bytes), plain.bytes);
+  assert.ok(zipped.bytes.length < plain.bytes.length / 2);
+  const unchanged = await f.request(path, { headers: { 'If-None-Match': zipped.headers.etag } });
+  assert.equal(unchanged.status, 304);
+  assert.equal(unchanged.bytes.length, 0);
+  assert.doesNotMatch((await f.request(path + 'old')).headers['cache-control'], /immutable/);
 });

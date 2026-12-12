@@ -166,7 +166,7 @@ function render(view) {
     body = `<h1>${title}</h1>${feedback}${pages[view.route](view)}`;
   }
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>${escape(title)} · Zetacord</title><link rel="stylesheet" href="/assets/dashboard.css"></head>
+    <title>${escape(title)} · Zetacord</title><link rel="stylesheet" href="/assets/dashboard.css?v=${styleVersion}"></head>
     <body><a class="skip" href="#main">Skip to content</a><header><a class="brand" href="/">Zetacord <span>Control Panel</span></a>${logout}</header>
     ${nav}<main id="main">${body}</main></body></html>`;
 }
@@ -242,4 +242,5 @@ nav[aria-label="Activity pages"]{padding:24px 0}
 }
 @media(max-width:360px){.cards{grid-template-columns:1fr}}
 `;
-module.exports = { render, stylesheet };
+const styleVersion = require('node:crypto').createHash('sha256').update(stylesheet).digest('hex').slice(0, 20);
+module.exports = { render, stylesheet, styleVersion };
