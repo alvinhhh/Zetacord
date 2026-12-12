@@ -157,3 +157,45 @@ test('command rejects DMs, foreign guilds and bots without touching game state',
   }
   assert.equal(s.c.db.prepare('SELECT COUNT(*) AS n FROM creature_players').get().n, 0);
 });
+
+test('capsule cards use the selected species odds, keep the original dex snapshot and mark duplicate copies', async t => {
+  const s = setup(t);
+  const run = async (id, roll, now) => {
+    game.perform(s.c.db, s.request('draw', { interaction: id, now }), () => roll);
+    const i = s.interaction('draw', {}, { id });
+    await game.commands[0].execute(i, s.c);
+    return i.replies[0];
+  };
+  const first = await run('200000000000010001', 999, 1000);
+  assert.match(first.content, /Starweft.*New species.*\nNext capsule: <t:1801:R>/);
+  assert.match(first.embeds[0].fields[0].name, /Mythic · 2%/);
+  assert.match(first.embeds[0].fields[1].value, /1\/9 species/);
+  const second = await run('200000000000010002', 0, 1000 + game.COOLDOWN);
+  assert.notEqual(first.embeds[0].color, second.embeds[0].color);
+  assert.match(JSON.stringify(second), /Common · 30%.*2\/9 species.*2 more Wickroot and 2 more essence/);
+  const third = await run('200000000000010003', 0, 1000 + game.COOLDOWN * 2);
+  assert.match(third.content, /Copy 2/);
+  assert.deepEqual(await run('200000000000010001', 0, 1000 + game.COOLDOWN * 3), first);
+  assert.equal(game.collect(s.c.db, guild, user).draws, 3);
+});
+
+test('dex separates missing and evolution-only creatures, tracks recipe readiness and reports post-action totals', async t => {
+  const s = setup(t);
+  const run = async (action, args) => {
+    const i = s.interaction(action, args);
+    await game.commands[0].execute(i, s.c);
+    return i.replies[0];
+  };
+  const empty = await run('collection');
+  assert.match(empty.content, /0\/9 species.*\n.*Capsule ready/);
+  assert.match(JSON.stringify(empty), /Groveglow · Evolution only/);
+  s.seed('wickroot', 5, 2);
+  s.seed('starweft', 1000000);
+  const before = await run('collection');
+  assert.match(JSON.stringify(before), /1,000,000.*Ready · .*\/creature evolve species:wickroot/);
+  const result = await run('evolve', { species: 'wickroot' });
+  assert.match(JSON.stringify(result), /3 × Wickroot · 1 × Groveglow · 0 essence/);
+  const release = await run('release', { species: 'starweft', count: 2 });
+  assert.match(release.content, /999,998 remaining · 2 essence total/);
+  assert.match((await run('collection')).content, /3\/9 species/);
+});

@@ -5,7 +5,9 @@ const {
   ModalBuilder, ActionRowBuilder, TextInputBuilder, TextInputStyle,
 } = require('discord.js');
 const { init, home, fail, quiet } = require('./store');
-const { administrator, managedChannel, publicText, has } = require('./access');
+const { administrator, isStaffOnlyChannel, managedChannel, publicText, has } = require('./access');
+const { privateLists } = require('../automation/lists');
+const { clean, when, relative } = require('../engagement/display');
 
 const reply = (i, content) => i.reply({ content, flags: MessageFlags.Ephemeral, allowedMentions: quiet });
 const edit = (i, content) => i.editReply({ content, allowedMentions: quiet });
@@ -15,7 +17,7 @@ function ready(i, context) {
   return context.db;
 }
 const integerId = text => {
-  if (!/^[1-9]\d{0,14}$/.test(text)) fail('Enter a valid reminder ID.');
+  if (!/^[1-9]\d{0,14}$/.test(text)) fail('Copy the numeric ID from `/reminder list` without the # sign.');
   return Number(text);
 };
 function keyword(text) {
@@ -23,6 +25,39 @@ function keyword(text) {
   if (value.length < 2 || value.length > 60) fail('Keywords must contain 2–60 characters.');
   return value;
 }
+
+const lists = privateLists('member', {
+  reminders(i, context) {
+    const db = ready(i, context);
+    const items = db.prepare(`SELECT id,body,due_ms,state,attempts FROM mt_reminders WHERE guild_id=? AND user_id=?
+      AND state IN ('pending','sending','failed') ORDER BY state='failed',due_ms,id LIMIT 25`).all(i.guildId, i.user.id);
+    const rows = items.map(r => {
+      const state = r.state === 'failed' ? 'Delivery failed' : r.state === 'sending' ? 'Sending' :
+        `${r.attempts ? 'Retry' : 'Due'} ${when(r.due_ms)}`;
+      return `**#${r.id}** · ${state}\n${clean(r.body, 86)}`;
+    });
+    const failed = items.some(r => r.state === 'failed');
+    return { title: 'DM reminders', rows, empty: 'No pending reminders. Schedule a DM with `/reminder add`.',
+      hint: failed ? 'For failed reminders, check your DMs and reschedule with `/reminder add`. Remove the old ID with `/reminder cancel`.' :
+        'Use `/reminder cancel` with a pending reminder ID.' };
+  },
+  counters(i, context) {
+    const db = ready(i, context);
+    const items = db.prepare(`SELECT c.kind,c.channel_id,c.updated_ms,s.template,s.notation,s.role_id,x.source
+      FROM mt_counters c LEFT JOIN mt_counter_styles s USING (guild_id,kind)
+      LEFT JOIN mt_counter_sources x USING (guild_id,kind) WHERE c.guild_id=? ORDER BY c.kind`).all(i.guildId);
+    const rows = items.map(r => {
+      const source = r.role_id ? ` · <@&${r.role_id}>` : r.source ? ` · ${clean(r.source)}` : '';
+      const next = r.updated_ms + 600000;
+      const timing = next > Date.now() ? `eligible for a check ${relative(next)}` : 'check due';
+      return `${r.kind} · <#${r.channel_id}>${source}\n${r.notation || 'plain'}${r.template ? ` · ${clean(r.template)}` : ''} · ${timing}`;
+    });
+    return { title: 'Channel counters', rows, empty: 'No counters configured. Start with `/servertools counter set` and an existing voice channel.',
+      hint: 'Removing a counter keeps its channel and current name.' };
+  },
+}, async (i, context, kind) => {
+  if (kind === 'counters') await administrator(i);
+});
 
 const reminder = {
   data: new SlashCommandBuilder().setName('reminder').setDescription('Manage direct-message reminders').setDMPermission(false)
@@ -37,20 +72,20 @@ const reminder = {
     const sub = i.options.getSubcommand();
     if (sub === 'add') {
       const count = db.prepare("SELECT count(*) AS n FROM mt_reminders WHERE guild_id=? AND user_id=? AND state IN ('pending','sending')").get(i.guildId, i.user.id).n;
-      if (count >= 25) fail('You can have up to 25 pending reminders.');
+      if (count >= 25) fail('You can have up to 25 pending reminders. Check `/reminder list` and free a slot with `/reminder cancel`.');
       const body = i.options.getString('text', true).trim();
       if (!body) fail('Enter reminder text.');
       const due = Date.now() + i.options.getInteger('minutes', true) * 60000;
       const result = db.prepare('INSERT INTO mt_reminders(guild_id,user_id,body,due_ms) VALUES(?,?,?,?)').run(i.guildId, i.user.id, body, due);
-      return reply(i, `Reminder #${result.lastInsertRowid} scheduled for <t:${Math.floor(due / 1000)}:f>. Direct messages must be enabled.`);
+      return reply(i, `**Reminder #${result.lastInsertRowid}** · DM scheduled for ${when(due)}\nKeep DMs enabled. Cancel with \`/reminder cancel id:${result.lastInsertRowid}\`.`);
     }
     if (sub === 'cancel') {
       const id = integerId(i.options.getString('id', true));
       const result = db.prepare("DELETE FROM mt_reminders WHERE id=? AND guild_id=? AND user_id=? AND state IN ('pending','failed')").run(id, i.guildId, i.user.id);
       return reply(i, result.changes ? `Reminder #${id} canceled.` : 'Reminder not found, already delivered, or currently being delivered.');
     }
-    const rows = db.prepare("SELECT id,due_ms,state FROM mt_reminders WHERE guild_id=? AND user_id=? AND state IN ('pending','sending','failed') ORDER BY due_ms LIMIT 25").all(i.guildId, i.user.id);
-    return reply(i, rows.map(r => `#${r.id} · <t:${Math.floor(r.due_ms / 1000)}:f> · ${r.state}`).join('\n') || 'No pending reminders.');
+    await i.deferReply({ flags: MessageFlags.Ephemeral });
+    return lists.show(i, context, 'reminders');
   },
 };
 
@@ -65,9 +100,10 @@ const afk = {
       db.prepare('DELETE FROM mt_afk WHERE guild_id=? AND user_id=?').run(i.guildId, i.user.id);
       return reply(i, 'Away status cleared.');
     }
+    const reason = i.options.getString('reason')?.trim() || 'Away';
     db.prepare(`INSERT INTO mt_afk VALUES(?,?,?,?) ON CONFLICT(guild_id,user_id)
-      DO UPDATE SET reason=excluded.reason,since_ms=excluded.since_ms`).run(i.guildId, i.user.id, i.options.getString('reason')?.trim() || 'Away', Date.now());
-    return reply(i, 'Away status set. Your next server message clears it.');
+      DO UPDATE SET reason=excluded.reason,since_ms=excluded.since_ms`).run(i.guildId, i.user.id, reason, Date.now());
+    return reply(i, `**Away**${reason === 'Away' ? '' : ` · ${clean(reason)}`}\nMembers see this when they mention you. Send a message or use \`/afk clear\` to return.`);
   },
 };
 
@@ -88,16 +124,17 @@ const highlight = {
     }
     if (sub === 'list') {
       const rows = db.prepare('SELECT keyword FROM mt_highlights WHERE guild_id=? AND user_id=? ORDER BY keyword').all(i.guildId, i.user.id);
-      return reply(i, rows.map(r => `• ${r.keyword}`).join('\n') || 'No keyword alerts.');
+      return reply(i, rows.length ? `**Keyword alerts · ${rows.length}/10**\n${rows.map(r => `• ${clean(r.keyword)}`).join('\n')}\nUse \`/highlight remove\` for one keyword or \`/highlight clear\` for all.` :
+        'No keyword alerts. Opt in to DMs with `/highlight add`.');
     }
     const value = keyword(i.options.getString('keyword', true));
     if (sub === 'remove') {
-      db.prepare('DELETE FROM mt_highlights WHERE guild_id=? AND user_id=? AND keyword=?').run(i.guildId, i.user.id, value);
-      return reply(i, 'Keyword removed.');
+      const removed = db.prepare('DELETE FROM mt_highlights WHERE guild_id=? AND user_id=? AND keyword=?').run(i.guildId, i.user.id, value);
+      return reply(i, removed.changes ? `Removed the alert for “${clean(value)}”.` : 'Keyword not found. Check `/highlight list`.');
     }
-    if (db.prepare('SELECT count(*) AS n FROM mt_highlights WHERE guild_id=? AND user_id=?').get(i.guildId, i.user.id).n >= 10) fail('You can have up to 10 keywords.');
-    db.prepare('INSERT OR IGNORE INTO mt_highlights VALUES(?,?,?)').run(i.guildId, i.user.id, value);
-    return reply(i, 'Keyword alert enabled. Alerts contain a link and require current channel access. Limit: one alert per minute.');
+    if (db.prepare('SELECT count(*) AS n FROM mt_highlights WHERE guild_id=? AND user_id=?').get(i.guildId, i.user.id).n >= 10) fail('You can have up to 10 keywords. Remove one with `/highlight remove`.');
+    const added = db.prepare('INSERT OR IGNORE INTO mt_highlights VALUES(?,?,?)').run(i.guildId, i.user.id, value);
+    return reply(i, `Alert ${added.changes ? 'enabled' : 'already enabled'} for “${clean(value)}”. You’ll receive at most one link per minute from channels you can read.`);
   },
 };
 
@@ -110,13 +147,15 @@ const form = {
     const db = ready(i, context);
     if (i.options.getSubcommand() === 'list') {
       const rows = db.prepare('SELECT name FROM mt_forms WHERE guild_id=? ORDER BY name').all(i.guildId);
-      return reply(i, rows.map(r => r.name).join('\n') || 'No forms configured.');
+      return reply(i, rows.length ? `**Staff forms**\n${rows.map(r => `\`${r.name}\``).join(' · ')}\nOpen one with \`/form submit\`.` :
+        'No forms configured. Staff can create one with `/servertools forms create`.');
     }
     const entry = db.prepare('SELECT * FROM mt_forms WHERE guild_id=? AND name=?').get(i.guildId, i.options.getString('name', true).trim().toLowerCase());
     if (!entry) fail('Form not found. Use /form list.');
     const now = Date.now();
     db.prepare('DELETE FROM mt_form_sessions WHERE guild_id=? AND expires_ms<?').run(i.guildId, now);
-    if (db.prepare('SELECT count(*) AS n FROM mt_form_sessions WHERE guild_id=? AND user_id=?').get(i.guildId, i.user.id).n >= 3) fail('Finish an open form or wait ten minutes.');
+    const sessions = db.prepare('SELECT count(*) AS n, MIN(expires_ms) AS first FROM mt_form_sessions WHERE guild_id=? AND user_id=?').get(i.guildId, i.user.id);
+    if (sessions.n >= 3) fail(`You have three open forms. Finish one or try again ${relative(sessions.first)}.`);
     const token = randomBytes(18).toString('hex');
     db.prepare('INSERT INTO mt_form_sessions VALUES(?,?,?,?,?)').run(token, i.guildId, i.user.id, entry.id, now + 600000);
     const modal = new ModalBuilder().setCustomId(`mt:form:${token}`).setTitle(`Form: ${entry.name}`)
@@ -170,13 +209,13 @@ const servertools = {
     if (group === 'starboard') {
       if (sub === 'off') {
         db.prepare('DELETE FROM mt_starboards WHERE guild_id=?').run(i.guildId);
-        return edit(i, 'Starboard disabled. Tracked posts will be removed on the next maintenance tick.');
+        return edit(i, 'Starboard disabled. Cleanup of tracked links starts on the next maintenance check.');
       }
       const channel = await managedChannel(i, i.options.getChannel('channel', true).id, [P.SendMessages]);
       if (!publicText(channel)) fail('Select a public, non-NSFW text channel with no restricted view or history overwrites.');
       db.prepare(`INSERT INTO mt_starboards VALUES(?,?,?) ON CONFLICT(guild_id)
         DO UPDATE SET channel_id=excluded.channel_id,threshold=excluded.threshold`).run(i.guildId, channel.id, i.options.getInteger('threshold', true));
-      return edit(i, 'Starboard configured. Only links to public, non-NSFW text messages qualify.');
+      return edit(i, `Starboard · <#${channel.id}> · ${i.options.getInteger('threshold', true)} distinct stars required.\nOnly links to public, non-NSFW text messages qualify. Bots and the author don’t count.`);
     }
     if (group === 'forms') {
       const name = i.options.getString('name', true).trim().toLowerCase();
@@ -188,16 +227,18 @@ const servertools = {
           db.prepare('DELETE FROM mt_form_sessions WHERE form_id=?').run(existing.id);
           db.prepare("UPDATE mt_submissions SET state='canceled',body='' WHERE form_id=? AND state='pending'").run(existing.id);
         }
-        return edit(i, 'Form removed.');
+        return edit(i, existing ? `Removed \`${name}\` and cancelled pending responses.` : 'Form not found. Check `/form list`.');
       }
       const channel = await managedChannel(i, i.options.getChannel('channel', true).id, [P.SendMessages, P.EmbedLinks]);
-      if (channel.type !== ChannelType.GuildText || has(channel, i.guild.roles.everyone, P.ViewChannel)) fail('Use a staff text channel that denies access to @everyone.');
+      if (!await isStaffOnlyChannel(i.guild, channel, i.client.user.id)) {
+        fail('Use a private staff text channel restricted from @everyone and non-staff roles or members.');
+      }
       if (!existing && db.prepare('SELECT count(*) AS n FROM mt_forms WHERE guild_id=?').get(i.guildId).n >= 20) fail('You can configure up to 20 forms.');
       const prompt = i.options.getString('prompt', true).trim();
       if (!prompt) fail('Enter a response field label.');
       db.prepare(`INSERT INTO mt_forms(guild_id,name,prompt,channel_id) VALUES(?,?,?,?) ON CONFLICT(guild_id,name)
         DO UPDATE SET prompt=excluded.prompt,channel_id=excluded.channel_id`).run(i.guildId, name, prompt, channel.id);
-      return edit(i, `Form ${name} configured. Members can use /form submit.`);
+      return edit(i, `Responses to \`${name}\` go to <#${channel.id}>. Members can use \`/form submit name:${name}\`.`);
     }
     if (group === 'voice') {
       if (sub === 'off') {
@@ -210,19 +251,16 @@ const servertools = {
         || db.prepare('SELECT 1 FROM mt_voice_rooms WHERE channel_id=?').get(lobby.id)) fail('A counter or temporary room cannot be used as the lobby.');
       db.prepare(`INSERT INTO mt_voice_config VALUES(?,?,?) ON CONFLICT(guild_id)
         DO UPDATE SET lobby_id=excluded.lobby_id,user_limit=excluded.user_limit`).run(i.guildId, lobby.id, i.options.getInteger('limit', true));
-      return edit(i, 'Temporary voice rooms configured. Rooms copy lobby permissions; room creators receive no extra permissions.');
+      return edit(i, `Voice lobby · <#${lobby.id}> · ${i.options.getInteger('limit', true)} members per room.\nNew rooms copy lobby permissions. Creators receive no extra permissions.`);
     }
-    if (sub === 'list') {
-      const rows = db.prepare('SELECT kind,channel_id FROM mt_counters WHERE guild_id=? ORDER BY kind').all(i.guildId);
-      return edit(i, rows.map(row => row.kind + ' · <#' + row.channel_id + '>').join('\n') || 'No counters configured.');
-    }
+    if (sub === 'list') return lists.show(i, context, 'counters');
     const kind = i.options.getString('kind', true);
     const key = counterKey(kind, i.options.getString('slot'));
     if (sub === 'remove') {
-      db.prepare('DELETE FROM mt_counters WHERE guild_id=? AND kind=?').run(i.guildId, key);
+      const removed = db.prepare('DELETE FROM mt_counters WHERE guild_id=? AND kind=?').run(i.guildId, key);
       db.prepare('DELETE FROM mt_counter_styles WHERE guild_id=? AND kind=?').run(i.guildId, key);
       db.prepare('DELETE FROM mt_counter_sources WHERE guild_id=? AND kind=?').run(i.guildId, key);
-      return edit(i, 'Counter updates disabled.');
+      return edit(i, removed.changes ? `Stopped \`${key}\`. The channel keeps its current name.` : 'Counter not found. Check the kind and slot with `/servertools counter list`.');
     }
     const channel = await managedChannel(i, i.options.getChannel('channel', true).id, [P.ManageChannels]);
     if (channel.type !== ChannelType.GuildVoice) fail('Select a voice channel.');
@@ -231,7 +269,7 @@ const servertools = {
     const used = db.prepare('SELECT kind FROM mt_counters WHERE guild_id=? AND channel_id=?').get(i.guildId, channel.id);
     if (used && used.kind !== key) fail('That channel is already used by another counter.');
     const template=i.options.getString('template'), notation=i.options.getString('notation') || 'plain';
-    if (template && !template.includes('{count}')) fail('Include {count} in the counter name.');
+    if (template && !template.includes('{count}')) fail('Include `{count}` in the template, such as `Members · {count}`.');
     const role=kind==='role' ? i.options.getRole('role') : null;
     if (kind==='role' && (!role || role.guild.id!==i.guildId)) fail('Choose the role to count.');
     const source = i.options.getString('source')?.trim();
@@ -252,11 +290,12 @@ const servertools = {
       db.exec('ROLLBACK');
       throw error;
     }
-    return edit(i, 'Counter configured. Updates run at most once every ten minutes.');
+    return edit(i, `Saved \`${key}\` · <#${channel.id}> · ${notation}${template ? ` · ${clean(template)}` : ''}\nChecks run at most once every ten minutes.`);
   },
 };
 
 async function component(i, context) {
+  if (await lists.component(i, context)) return true;
   if (!i.isModalSubmit?.() || !/^mt:form:[a-f0-9]{36}$/.test(i.customId)) return false;
   const db = ready(i, context);
   const token = i.customId.slice(8);
@@ -267,8 +306,8 @@ async function component(i, context) {
   if (!entry) { await reply(i, 'This form is no longer available.'); return true; }
   const body = i.fields.getTextInputValue('response').trim();
   if (!body || body.length > 2000) fail('Enter a response of 1–2000 characters.');
-  const recent = db.prepare('SELECT count(*) AS n FROM mt_submissions WHERE guild_id=? AND user_id=? AND created_ms>?').get(i.guildId, i.user.id, now - 86400000).n;
-  if (recent >= 10) fail('You can submit up to 10 forms per day.');
+  const recent = db.prepare('SELECT count(*) AS n, MIN(created_ms) AS first FROM mt_submissions WHERE guild_id=? AND user_id=? AND created_ms>?').get(i.guildId, i.user.id, now - 86400000);
+  if (recent.n >= 10) fail(`You can submit up to 10 forms per day. The next slot opens ${relative(recent.first + 86400000)}.`);
   db.exec('SAVEPOINT mt_submit');
   try {
     const claimed = db.prepare('DELETE FROM mt_form_sessions WHERE token=? AND guild_id=? AND user_id=? AND expires_ms>?')
@@ -281,7 +320,7 @@ async function component(i, context) {
     db.exec('ROLLBACK TO mt_submit; RELEASE mt_submit');
     throw error;
   }
-  await reply(i, 'Response saved for delivery to staff. Delivery may be delayed if the staff channel is unavailable.');
+  await reply(i, `Response saved for delivery to staff · \`${entry.name}\`. You have ${9 - recent.n} of 10 submissions left in the rolling 24-hour window.`);
   return true;
 }
 

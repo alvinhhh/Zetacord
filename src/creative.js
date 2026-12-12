@@ -1,5 +1,7 @@
 const { SlashCommandBuilder, PermissionFlagsBits, MessageFlags } = require('discord.js');
 const { fail } = require('./administration/common');
+const { clean, relative, when, panel } = require('./engagement/display');
+const DAY = 86400000;
 
 const data = new SlashCommandBuilder()
   .setName('creative')
@@ -53,18 +55,25 @@ function init(db) {
     CREATE INDEX IF NOT EXISTS creative_daily ON creative_usage(guild,day,kind,user)`);
 }
 
+function allowance(db, guild, user, kind, now, total) {
+  const day = Math.floor(now / DAY);
+  const used = db.prepare(`SELECT COUNT(*) AS n, COUNT(CASE WHEN user=? THEN 1 END) AS own
+    FROM creative_usage WHERE day=? AND guild=? AND kind=?`).get(user, day, guild, kind);
+  const personal = Math.min(total, kind === 'image' ? 2 : 10);
+  return {
+    reset: (day + 1) * DAY, serverFull: used.n >= total,
+    remaining: Math.max(0, Math.min(total - used.n, personal - used.own)),
+  };
+}
+
 function reserve(db, guild, user, id, kind, now, total) {
-  const day = Math.floor(now / 86400000);
+  const day = Math.floor(now / DAY);
   db.exec('BEGIN IMMEDIATE');
   try {
     db.prepare('DELETE FROM creative_usage WHERE day < ?').run(day - 1);
-    const used = db
-      .prepare(
-        'SELECT COUNT(*) AS n, COUNT(CASE WHEN user=? THEN 1 END) AS own FROM creative_usage WHERE day=? AND guild=? AND kind=?',
-      )
-      .get(user, day, guild, kind);
-    if (used.n >= total || used.own >= Math.min(total, kind === 'image' ? 2 : 10))
-      fail('Daily request limit reached. The limit resets at midnight UTC.');
+    const quota = allowance(db, guild, user, kind, now, total);
+    if (quota.remaining === 0)
+      fail(`${quota.serverFull ? 'Server' : 'Personal'} daily ${kind} request limit reached. Resets ${when(quota.reset)}.`);
     if (
       !db.prepare('INSERT OR IGNORE INTO creative_usage VALUES(?,?,?,?,?)').run(id, guild, user, day, kind)
         .changes
@@ -109,7 +118,7 @@ async function generate(kind, model, key, request, character, fetchImpl = fetch)
     if (!encoded) fail('The image model returned no image data. Select a model with base64 output.');
     const buffer = Buffer.from(encoded, 'base64');
     if (!buffer.length || buffer.length > 8 * 1024 * 1024) fail('The image exceeds the attachment limit.');
-    return { files: [{ attachment: buffer, name: 'image.png' }] };
+    return { files: [{ attachment: buffer, name: 'image.png' }], allowedMentions: { parse: [] } };
   }
   const content = (output.output || [])
     .flatMap((v) => v.content || [])
@@ -118,7 +127,7 @@ async function generate(kind, model, key, request, character, fetchImpl = fetch)
     .join('\n');
   if (!content) fail('The model returned no text.');
   return content.length > 1950
-    ? { files: [{ attachment: Buffer.from(content), name: 'response.txt' }] }
+    ? { files: [{ attachment: Buffer.from(content), name: 'response.txt' }], allowedMentions: { parse: [] } }
     : { content, allowedMentions: { parse: [] } };
 }
 
@@ -130,7 +139,10 @@ async function execute(i, c) {
     const rows = c.db
       .prepare('SELECT name FROM creative_characters WHERE guild=? ORDER BY name')
       .all(i.guildId);
-    return quiet(rows.map((r) => r.name).join('\n') || 'No server characters.');
+    const list = rows.map((r) => `• ${clean(r.name)}`).join('\n');
+    return i.reply({ ...panel(c, `Server characters · ${rows.length}/25`, list ?
+      `${list}\n\nChoose a name in the \`character\` option of \`/creative ask\`.` :
+      'No characters yet. Staff can add one with `/creative character`.'), flags: MessageFlags.Ephemeral });
   }
   if (action === 'character' || action === 'remove') {
     if (!i.memberPermissions.has(PermissionFlagsBits.ManageGuild)) fail('Manage Server is required.');
@@ -140,18 +152,20 @@ async function execute(i, c) {
       const result = c.db
         .prepare('DELETE FROM creative_characters WHERE guild=? AND name=?')
         .run(i.guildId, name);
-      return quiet(result.changes ? 'Character removed.' : 'Character not found.');
+      return quiet(result.changes ? `Removed “${clean(name)}”.` : 'Character not found. Check `/creative characters`.');
     }
     const rows = c.db
       .prepare('SELECT COUNT(*) AS count FROM creative_characters WHERE guild=? AND name<>?')
       .get(i.guildId, name);
-    if (rows.count >= 25) fail('A server can have up to 25 characters.');
+    if (rows.count >= 25) fail('A server can have up to 25 characters. Free a slot with `/creative remove`.');
+    const description = i.options.getString('description', true);
+    if (!description.trim()) fail('Describe the character’s personality in the `description` option.');
     c.db
       .prepare(
         'INSERT INTO creative_characters VALUES(?,?,?) ON CONFLICT(guild,name) DO UPDATE SET description=excluded.description',
       )
-      .run(i.guildId, name, i.options.getString('description', true));
-    return quiet('Character saved.');
+      .run(i.guildId, name, description);
+    return quiet(`Saved “${clean(name)}”. Select it with \`/creative ask\`.`);
   }
   const kind = action === 'image' ? 'image' : 'text',
     label = kind.toUpperCase();
@@ -159,16 +173,32 @@ async function execute(i, c) {
     key = process.env.OPENAI_API_KEY;
   const budget = Number(process.env['ZETACORD_AI_' + label + '_DAILY_LIMIT']);
   if (!model || !key || !Number.isSafeInteger(budget) || budget < 1)
-    fail('The server operator has not enabled this feature.');
+    fail(`The server operator has not enabled ${kind === 'image' ? 'image generation' : 'text requests'}.`);
   const name = i.options.getString('character');
   const character =
     name &&
     c.db.prepare('SELECT description FROM creative_characters WHERE guild=? AND name=?').get(i.guildId, name);
-  if (name && !character) fail('Unknown character. Use /creative characters.');
+  if (name && !character) fail('Unknown character. Check the name with `/creative characters`.');
+  const request = i.options.getString('request', true);
+  if (!request.trim()) fail('Enter a request before submitting.');
   await i.deferReply({ flags: MessageFlags.Ephemeral });
   reserve(c.db, i.guildId, i.user.id, i.id, kind, Date.now(), budget);
-  await i.editReply(
-    await generate(kind, model, key, i.options.getString('request', true), character?.description),
-  );
+  const remaining = () => {
+    const quota = allowance(c.db, i.guildId, i.user.id, kind, Date.now(), budget);
+    return `${quota.remaining} ${kind} request${quota.remaining === 1 ? '' : 's'} remaining · Resets ${relative(quota.reset)}`;
+  };
+  let result;
+  try {
+    result = await generate(kind, model, key, request, character?.description);
+  } catch (error) {
+    const detail = error.expose ? error.message : 'The provider could not return a response. Try again later.';
+    fail(`${detail}\nThis attempt counted toward the daily limit. ${remaining()}`);
+  }
+  const title = kind === 'image' ? 'Generated image' : name ? `Reply from ${clean(name)}` : 'Response';
+  const body = result.content ? clean(result.content, 4096, true) : kind === 'image' ? null : 'The full response is attached as `response.txt`.';
+  const payload = panel(c, title, body, [{ name: 'Daily quota', value: remaining() }]);
+  if (result.files) payload.files = result.files;
+  if (kind === 'image') payload.embeds[0].image = { url: 'attachment://image.png' };
+  await i.editReply(payload);
 }
 module.exports = { init, reserve, generate, commands: [{ data, execute }] };

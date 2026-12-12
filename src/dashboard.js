@@ -61,8 +61,17 @@ function createDashboard({ client, config, db, env = process.env, fetchImpl = gl
       // Refresh roles as well as membership so permission revocations take effect.
       await guild.roles.fetch();
       const member = await guild.members.fetch({ user: userId, force: true });
-      return !!member && member.permissions.has(32n);
-    } catch { return false; }
+      return member && member.permissions.has(32n) ? 'ok' : 'denied';
+    } catch (error) {
+      const code = Number(error?.code ?? error?.rawError?.code);
+      const status = Number(error?.status ?? error?.statusCode);
+      const net = typeof error?.code === 'string' && /^(?:ECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE|UND_ERR_)/i.test(error.code);
+      const transient =
+        code === 429 || code === 20028 || code === 20029 || status === 429 || (status >= 500 && status <= 599) ||
+        ['RateLimitError', 'AbortError', 'TimeoutError', 'FetchError'].includes(error?.name) || net ||
+        /rate limit|timed out|timeout|network|fetch failed|unavailable/i.test(error?.message || '');
+      return transient ? 'unavailable' : 'denied';
+    }
   }
   async function discord(url, request = {}) {
     const response = await fetchImpl(url, { ...request, signal: AbortSignal.timeout(10_000), redirect: 'error' });
@@ -75,24 +84,35 @@ function createDashboard({ client, config, db, env = process.env, fetchImpl = gl
   function redirect(res, location) { res.writeHead(303, { Location: location }); res.end(); }
   async function form(req) {
     if ((req.headers['content-type'] || '').split(';')[0].trim().toLowerCase() !== 'application/x-www-form-urlencoded') throw new Error('Invalid form.');
-    let body = '';
+    const chunks = [];
+    let total = 0;
     for await (const chunk of req) {
-      body += chunk;
-      if (Buffer.byteLength(body) > 4096) throw new Error('Form is too large.');
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > 4096) throw new Error('Form is too large.');
+      chunks.push(buf);
     }
+    const body = Buffer.concat(chunks).toString('utf8');
     const values = new URLSearchParams(body);
     for (const key of values.keys()) if (values.getAll(key).length !== 1) throw new Error('Invalid form.');
     return values;
   }
-  function data(page) {
+  function data(route, page) {
     const guild = settings.guildId;
+    if (route === '/shop') return { items: engagement.shop(db, guild) };
+    if (route === '/giveaways') return { style: engagement.giveawaySettings(db, guild) };
+    if (route === '/settings') return { xp: engagement.settings(db, guild) };
+    const ledger = route === '/activity';
+    const activity = db.prepare(`SELECT created_at,user_id,action,result FROM engagement_receipts
+      WHERE guild_id=? ORDER BY created_at DESC,interaction_id DESC LIMIT ? OFFSET ?`)
+      .all(guild, ledger ? 51 : 10, ledger ? (page - 1) * 50 : 0);
+    if (ledger) return { activity: activity.slice(0, 50), more: activity.length > 50 && page < 10_000 };
+    const since = now() - 86_400_000;
     const totals = db.prepare(`SELECT COUNT(*) AS members, COALESCE(SUM(opted_in),0) AS opted_in,
       COALESCE(SUM(xp),0) AS xp, COALESCE(SUM(points),0) AS points, COALESCE(SUM(coins),0) AS coins,
       COALESCE(SUM(daily_at >= ?),0) AS daily, COALESCE(SUM(work_at >= ?),0) AS work
-      FROM engagement_members WHERE guild_id=?`).get(now() - 86_400_000, now() - 86_400_000, guild);
-    const activity = db.prepare(`SELECT created_at,user_id,action,result FROM engagement_receipts
-      WHERE guild_id=? ORDER BY created_at DESC,interaction_id DESC LIMIT 51 OFFSET ?`).all(guild, (page - 1) * 50);
-    return { totals, xp: engagement.settings(db, guild), activity: activity.slice(0, 50), more: activity.length > 50 };
+      FROM engagement_members WHERE guild_id=?`).get(since, since, guild);
+    return { totals, xp: engagement.settings(db, guild), activity };
   }
   const server = http.createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -100,7 +120,7 @@ function createDashboard({ client, config, db, env = process.env, fetchImpl = gl
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
     res.setHeader('Strict-Transport-Security', 'max-age=31536000');
-    const fail = (status, message) => send(res, status, render({ error: message }));
+    const fail = (status, message, back) => send(res, status, render({ error: message, back }));
     try {
       if (req.headers.host !== settings.authority) return fail(400, 'Invalid request host.');
       if (!req.url.startsWith('/') || req.url.startsWith('//')) return fail(400, 'Invalid request.');
@@ -131,7 +151,10 @@ function createDashboard({ client, config, db, env = process.env, fetchImpl = gl
         });
         if (typeof auth.access_token !== 'string' || auth.token_type?.toLowerCase() !== 'bearer') throw new Error('Discord authentication failed.');
         const user = await discord('https://discord.com/api/v10/users/@me', { headers: { Authorization: `Bearer ${auth.access_token}` } });
-        if (!/^\d{17,20}$/.test(user.id) || !await manager(user.id)) return fail(403, 'Manage Server permission is required in the configured server.');
+        if (!/^\d{17,20}$/.test(user.id)) return fail(403, 'Manage Server permission is required in the configured server.');
+        const access = await manager(user.id);
+        if (access === 'unavailable') return fail(503, 'Discord could not verify your permissions right now. Try signing in again shortly.');
+        if (access !== 'ok') return fail(403, 'Manage Server permission is required in the configured server.');
         if (sessions.size >= 500) return fail(503, 'Sign-in capacity reached. Try again later.');
         if (browser[SESSION_COOKIE]) sessions.delete(hash(browser[SESSION_COOKIE]));
         const sessionId = token();
@@ -141,61 +164,126 @@ function createDashboard({ client, config, db, env = process.env, fetchImpl = gl
       }
       const session = sessions.get(hash(browser[SESSION_COOKIE] || ''));
       if (!session) {
-        if (req.method !== 'GET') return fail(401, 'Sign in again.');
+        if (req.method !== 'GET') return fail(401, 'Your session expired. Sign in again before saving changes.');
         return send(res, 200, render({ signedOut: true }));
       }
-      if (!await manager(session.userId)) {
+      function screen(route, page = 1, fields = {}, statusCode = null) {
+        const model = data(route, page);
+        const edit = url.searchParams.get('edit');
+        if (route === '/shop') {
+          if (fields.draft) {
+            const draftId = fields.draft.get('id');
+            if (draftId) model.edit = model.items.find(item => item.item_id === draftId) || null;
+          } else if (edit) {
+            model.edit = model.items.find(item => item.item_id === edit);
+            if (!model.edit) return fail(404, 'This item is no longer in the shop. Return to the shop to choose another.', '/shop');
+          }
+        }
+        // A query string alone cannot confirm that a change was saved.
+        if (url.searchParams.get('saved') === '1' && session.notice?.route === route && !fields.feedback) {
+          model.notice = session.notice.message;
+          delete session.notice;
+        }
+        const status = statusCode ?? (fields.feedback ? 400 : 200);
+        return send(res, status, render({
+          ...model, ...fields, route, page, csrf: session.csrf, userId: session.userId,
+        }));
+      }
+      const access = await manager(session.userId);
+      if (access === 'denied') {
         sessions.delete(hash(browser[SESSION_COOKIE]));
         res.setHeader('Set-Cookie', cookie(SESSION_COOKIE, '', 0));
         return fail(403, 'Manage Server permission is required in the configured server.');
       }
+      if (access === 'unavailable') {
+        if (req.method === 'POST') {
+          if (req.headers.origin !== settings.origin) return fail(403, 'Invalid request origin.');
+          let values;
+          try { values = await form(req); } catch { return fail(503, 'Could not verify your permissions right now. Reload the page and try again.', '/'); }
+          if (!equal(values.get('csrf'), session.csrf)) return fail(403, 'Invalid form token. Reload the page and try again.');
+          if (url.pathname === '/logout') {
+            sessions.delete(hash(browser[SESSION_COOKIE]));
+            res.setHeader('Set-Cookie', cookie(SESSION_COOKIE, '', 0));
+            return redirect(res, '/');
+          }
+          const route = url.pathname.startsWith('/shop/') ? '/shop'
+            : url.pathname === '/giveaways/style' ? '/giveaways'
+              : url.pathname === '/settings/xp' ? '/settings' : null;
+          if (route) {
+            return screen(route, 1, {
+              feedback: 'Discord could not verify your permissions right now. Your draft was kept — try again shortly.',
+              draft: url.pathname === '/shop/remove' ? null : values,
+            }, 503);
+          }
+        }
+        const back = ['/', '/settings', '/activity', '/shop', '/giveaways'].includes(url.pathname) ? url.pathname : '/';
+        return fail(503, 'Discord could not verify your permissions right now. Your session was kept — try again shortly.', back);
+      }
+      function saved(route, message) {
+        session.notice = { route, message };
+        return redirect(res, `${route}?saved=1`);
+      }
       if (req.method === 'POST') {
         if (req.headers.origin !== settings.origin) return fail(403, 'Invalid request origin.');
         let values;
-        try { values = await form(req); } catch { return fail(400, 'Invalid form.'); }
+        try { values = await form(req); } catch { return fail(400, 'This form could not be read. Reopen the page and try again.'); }
         if (!equal(values.get('csrf'), session.csrf)) return fail(403, 'Invalid form token. Reload the page and try again.');
         if (url.pathname === '/logout') {
           sessions.delete(hash(browser[SESSION_COOKIE]));
           res.setHeader('Set-Cookie', cookie(SESSION_COOKIE, '', 0));
           return redirect(res, '/');
         }
-        if (['/shop/save','/shop/remove','/giveaways/style'].includes(url.pathname)) {
-          const guild=settings.guildId;
+        if (['/shop/save', '/shop/remove', '/giveaways/style'].includes(url.pathname)) {
+          const guild = settings.guildId;
+          const route = url.pathname.startsWith('/shop/') ? '/shop' : '/giveaways';
           try {
-            engagement.once(db,guild,'dashboard:'+token(),session.userId,'dashboard:'+url.pathname.slice(1),now(),()=>{
-              if (url.pathname==='/giveaways/style') return engagement.configureGiveaways(db,guild,{
-                color:values.get('color') || 'none',label:values.get('label') || '',emoji:values.get('emoji') || 'none'
+            engagement.once(db, guild, 'dashboard:' + token(), session.userId, 'dashboard:' + url.pathname.slice(1), now(), () => {
+              if (route === '/giveaways') return engagement.configureGiveaways(db, guild, {
+                color: values.get('color') || 'none', label: values.get('label') || '', emoji: values.get('emoji') || 'none',
               });
-              const key=values.get('id') || '';
-              if (!/^[a-z0-9_-]{1,24}$/.test(key)) throw new engagement.InputError('Enter a valid item ID.');
-              if (url.pathname==='/shop/remove') return engagement.removeItem(db,guild,key);
-              return engagement.stock(db,guild,key,values.get('name'),Number(values.get('price')));
+              const key = values.get('id') || '';
+              if (!/^[a-z0-9_-]{1,24}$/.test(key)) throw new engagement.InputError('Use 1–24 lowercase letters, digits, underscores or hyphens for the item ID.');
+              if (url.pathname === '/shop/remove') {
+                if (!engagement.shop(db, guild).some(item => item.item_id === key)) {
+                  throw new engagement.InputError('This item is no longer in the shop. Check the current list.');
+                }
+                return engagement.removeItem(db, guild, key);
+              }
+              const rawPrice = values.get('price') || '';
+              if (!/^\d{1,10}$/.test(rawPrice)) throw new engagement.InputError('Enter a whole coin price from 1 to 1,000,000,000.');
+              return engagement.stock(db, guild, key, values.get('name'), Number(rawPrice));
             });
           } catch (error) {
-            if (error instanceof engagement.InputError) return fail(400,error.message);
+            if (error instanceof engagement.InputError) {
+              return screen(route, 1, { feedback: error.message, draft: url.pathname === '/shop/remove' ? null : values });
+            }
             throw error;
           }
-          return redirect(res,url.pathname.startsWith('/shop/')?'/shop?saved=1':'/giveaways?saved=1');
+          if (route === '/giveaways') return saved(route, 'Appearance saved for new giveaways.');
+          return saved(route, `${url.pathname === '/shop/remove' ? 'Removed' : 'Saved'} item ${values.get('id')}.`);
         }
         if (url.pathname !== '/settings/xp') return fail(404, 'Page not found.');
-        const amount = Number(values.get('amount')); const cooldown = Number(values.get('cooldown')) * 1000;
+        const amount = Number(values.get('amount'));
+        const cooldown = Number(values.get('cooldown')) * 1000;
         const enabled = values.get('enabled');
-        if (!['on', null].includes(enabled) || !/^\d{1,3}$/.test(values.get('amount') || '') || !/^\d{1,4}$/.test(values.get('cooldown') || '')) return fail(400, 'Enter valid XP settings.');
+        if (!['on', null].includes(enabled) || !/^\d{1,3}$/.test(values.get('amount') || '') || !/^\d{1,4}$/.test(values.get('cooldown') || '')) {
+          return screen('/settings', 1, { feedback: 'Enter 1–100 XP and a cooldown of 15–3,600 seconds in whole numbers.', draft: values });
+        }
         try {
           engagement.once(db, settings.guildId, `dashboard:${token()}`, session.userId, 'dashboard:xp-settings', now(),
             () => engagement.configureXP(db, settings.guildId, enabled === 'on', amount, cooldown));
         } catch (error) {
-          if (error instanceof engagement.InputError) return fail(400, error.message);
+          if (error instanceof engagement.InputError) return screen('/settings', 1, { feedback: error.message, draft: values });
           throw error;
         }
-        return redirect(res, '/settings?saved=1');
+        return saved('/settings', enabled === 'on' ? 'XP settings saved. Message XP is on.' : 'XP settings saved. Message XP is off.');
       }
       if (!['/', '/settings', '/activity', '/shop', '/giveaways'].includes(url.pathname)) return fail(404, 'Page not found.');
-      const page = Number(url.searchParams.get('page') || 1);
+      const rawPage = url.searchParams.get('page');
+      if (rawPage !== null && !/^\d{1,5}$/.test(rawPage)) return fail(400, 'Invalid activity page.');
+      const page = rawPage === null ? 1 : Number(rawPage);
       if (!Number.isSafeInteger(page) || page < 1 || page > 10_000) return fail(400, 'Invalid activity page.');
-      const extra=url.pathname==='/shop'?{items:engagement.shop(db,settings.guildId)}:
-        url.pathname==='/giveaways'?{style:engagement.giveawaySettings(db,settings.guildId)}:{};
-      send(res, 200, render({ ...data(page),...extra, route: url.pathname, page, saved: url.searchParams.get('saved') === '1', csrf: session.csrf, userId: session.userId }));
+      return screen(url.pathname, page);
     } catch {
       if (!res.headersSent) fail(503, 'Dashboard unavailable. Try again shortly.');
       else res.end();

@@ -42,3 +42,39 @@ test('invalid puzzle dates fail explicitly and slash requests recover privately'
   assert.match(reply.content, /out of date/); assert.equal(reply.flags, MessageFlags.Ephemeral);
   assert.equal(commands[0].data.toJSON().dm_permission, false);
 });
+
+test('daily streaks count one solve per UTC day across restarts, skip days and isolate servers and members', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const daily = require('../src/games/daily');
+  const { mkdtempSync, rmSync } = require('node:fs');
+  const { join } = require('node:path');
+  const dir = mkdtempSync(join(require('node:os').tmpdir(), 'daily-streak-')), path = join(dir, 'state.sqlite');
+  let db = new DatabaseSync(path); daily.init(db);
+  t.after(() => { db.close(); rmSync(dir, { force: true, recursive: true }); });
+  const start = Date.UTC(2026, 11, 11), day = 86400000;
+  const run = async (at, type, guildId = 'guild', id = 'user') => {
+    const createdAt = new Date(start + at), puzzle = puzzleFor(createdAt);
+    const guess = type === 'solve' ? puzzle.answer : type === 'same' ? puzzle.scramble : type;
+    let payload;
+    await commands[0].execute({ createdAt, guildId, user: { id }, options: { getString: () => guess }, reply: p => { payload = p; } }, { db });
+    assert.equal(payload.flags, 64); assert.deepEqual(payload.allowedMentions.parse, []);
+    return payload;
+  };
+  const first = await run(0, 'same');
+  assert.match(first.content, /All letters match/);
+  assert.match(first.embeds[0].description, /Next puzzle <t:\d+:R>/);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM daily_scramble_progress').get().n, 0);
+  const attempts = await Promise.all([run(day - 1, 'solve'), run(day - 1, 'solve')]);
+  assert.deepEqual(attempts[0], attempts[1]);
+  assert.deepEqual(await run(day - 1), attempts[0]);
+  db.close(); db = new DatabaseSync(path); daily.init(db);
+  assert.match((await run(day)).embeds[0].fields[0].value, /1 day.*Best 1 · 1 solved.*\nSolve today/);
+  const second = await run(day, 'solve');
+  assert.match(second.embeds[0].fields[0].value, /2 days.*Best 2 · 2 solved/);
+  assert.equal((await run(day, null, 'other')).embeds[0].fields.length, 0);
+  assert.equal((await run(day, null, 'guild', 'other')).embeds[0].fields.length, 0);
+  assert.match((await run(3 * day, 'wrong')).embeds[0].fields[0].value, /0 days/);
+  assert.match((await run(3 * day, 'solve')).embeds[0].fields[0].value, /1 day.*Best 2 · 3 solved/);
+  await run(2 * day, 'solve');
+  assert.equal(db.prepare('SELECT solved FROM daily_scramble_progress').get().solved, 3);
+});

@@ -54,17 +54,52 @@ function puzzleFor(date) {
 const data = new SlashCommandBuilder().setName('daily').setDescription('Solve today’s word scramble').setDMPermission(false)
   .addStringOption(option => option.setName('guess').setDescription('Your answer').setMaxLength(32));
 
-async function execute(i) {
-  if (!(i.createdAt instanceof Date) || !Number.isFinite(i.createdAt.getTime()))
-    return i.reply({ content: 'This puzzle request is out of date. Start another with /daily.', flags: MessageFlags.Ephemeral });
-  const puzzle = puzzleFor(i.createdAt);
-  const guess = i.options.getString('guess')?.trim();
-  const solved = guess?.trim().toLowerCase() === puzzle.answer;
-  const content = solved
-    ? `Solved: **${puzzle.answer.toUpperCase()}**. Next puzzle <t:${puzzle.next}:R>.`
-    : [guess && 'Try another word.', `**${puzzle.scramble.toUpperCase().split('').join(' ')}**`,
-      puzzle.clue, 'Submit your answer with `/daily guess`.'].filter(Boolean).join('\n');
-  await i.reply({ content, flags: MessageFlags.Ephemeral });
+function init(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS daily_scramble_progress (
+    guild TEXT NOT NULL, user TEXT NOT NULL, last_day INTEGER NOT NULL, streak INTEGER NOT NULL,
+    best INTEGER NOT NULL, solved INTEGER NOT NULL, PRIMARY KEY(guild,user)
+  ) STRICT`);
 }
 
-module.exports = { commands: [{ data, execute }], puzzleFor };
+function progress(db, guild, user, day, correct) {
+  if (!db || !guild || !user) return null;
+  // A single conditional write covers simultaneous solves and stale deliveries.
+  if (correct) db.prepare(`INSERT INTO daily_scramble_progress VALUES(?,?,?,1,1,1)
+    ON CONFLICT(guild,user) DO UPDATE SET last_day=excluded.last_day,
+      streak=CASE WHEN excluded.last_day=last_day+1 THEN streak+1 ELSE 1 END,
+      best=MAX(best,CASE WHEN excluded.last_day=last_day+1 THEN streak+1 ELSE 1 END), solved=solved+1
+    WHERE excluded.last_day>last_day`).run(guild, user, day);
+  const row = db.prepare('SELECT * FROM daily_scramble_progress WHERE guild=? AND user=?').get(guild, user);
+  if (!row || row.last_day > day) return null;
+  return { ...row, streak: row.last_day < day - 1 ? 0 : row.streak };
+}
+
+async function execute(i, context) {
+  const send = payload => i.reply({ ...payload, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+  if (!(i.createdAt instanceof Date) || !Number.isFinite(i.createdAt.getTime()))
+    return send({ content: 'This puzzle request is out of date. Start another with /daily.' });
+  const puzzle = puzzleFor(i.createdAt);
+  const day = puzzle.next / 86400 - 1;
+  const guess = i.options.getString('guess')?.trim().toLowerCase();
+  const correct = guess === puzzle.answer;
+  const stats = progress(context?.db, i.guildId, i.user?.id, day, correct);
+  const solved = correct || stats?.last_day === day;
+  const timer = `Next puzzle <t:${puzzle.next}:R>`;
+  const fields = [];
+  if (stats) fields.push({ name: 'Daily streak', value:
+    `**${stats.streak} day${stats.streak === 1 ? '' : 's'}** · Best ${stats.best} · ${stats.solved.toLocaleString('en-US')} solved` +
+    (!solved && stats.streak ? '\nSolve today to keep the streak.' : '') });
+  if (solved) return send({
+    content: `Solved: **${puzzle.answer.toUpperCase()}** · ${timer}`,
+    embeds: [{ color: 0x27886f, title: 'Daily scramble complete', description: puzzle.clue, fields }],
+  });
+  const lettersMatch = guess && [...guess].sort().join('') === [...puzzle.answer].sort().join('');
+  const hint = lettersMatch ? 'All letters match. Check the order.' : `Use all ${puzzle.answer.length} letters exactly once.`;
+  return send({
+    content: [guess && `Try another word. ${hint}`, 'Submit your answer with \`/daily guess\`.'].filter(Boolean).join('\n'),
+    embeds: [{ color: 0x4385db, title: `Daily scramble · ${puzzle.answer.length} letters`,
+      description: `**${puzzle.scramble.toUpperCase().split('').join(' ')}**\n${puzzle.clue}\n${timer}`, fields }],
+  });
+}
+
+module.exports = { init, commands: [{ data, execute }], puzzleFor };

@@ -1,5 +1,45 @@
-const { PermissionFlagsBits: P, ChannelType } = require('discord.js');
+const { PermissionFlagsBits: P, ChannelType, OverwriteType } = require('discord.js');
 const { fail } = require('./store');
+
+const STAFF_BITS = [
+  P.Administrator, P.ManageGuild, P.ModerateMembers, P.ManageChannels,
+  P.ManageMessages, P.BanMembers, P.KickMembers, P.MoveMembers,
+];
+function isStaffSubject(subject, botId, ownerId) {
+  if (!subject) return false;
+  if (subject.id === botId || subject.id === ownerId || subject.tags?.botId === botId) return true;
+  return STAFF_BITS.some(bit => subject.permissions?.has?.(bit));
+}
+
+async function isStaffOnlyChannel(guild, channel, botId) {
+  if (!channel || channel.type !== ChannelType.GuildText) return false;
+  const everyone = guild.roles?.everyone;
+  if (!everyone || has(channel, everyone, P.ViewChannel)) return false;
+  const roles = guild.roles?.fetch ? await guild.roles.fetch().catch(() => null) : null;
+  if (roles) {
+    for (const [roleId, role] of roles.entries()) {
+      const id = role?.id ?? roleId;
+      if (id === everyone.id || id === guild.id) continue;
+      if (!isStaffSubject(role, botId, guild.ownerId) && has(channel, role, P.ViewChannel)) return false;
+    }
+  }
+  for (const overwrite of channel.permissionOverwrites?.cache?.values?.() || []) {
+    if (!overwrite.allow?.has?.(P.ViewChannel)) continue;
+    if (overwrite.type === OverwriteType.Role) {
+      const role = roles?.get(overwrite.id);
+      if (!role || overwrite.id === everyone.id || overwrite.id === guild.id || !isStaffSubject(role, botId, guild.ownerId)) {
+        return false;
+      }
+    } else if (overwrite.type === OverwriteType.Member) {
+      if (overwrite.id === botId || overwrite.id === guild.ownerId) continue;
+      const member = await freshMember(guild, overwrite.id);
+      if (!isStaffSubject(member, botId, guild.ownerId)) return false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
 
 async function freshChannel(guild, id) {
   try { return await guild.channels.fetch(id, { force: true }); } catch { return null; }
@@ -57,10 +97,9 @@ async function managedChannel(i, channelId, permissions = []) {
 
 async function staffDestination(guild, id, botId) {
   const channel = await freshChannel(guild, id);
-  if (!channel || channel.type !== ChannelType.GuildText) return null;
-  if (has(channel, guild.roles.everyone, P.ViewChannel)) return null;
+  if (!await isStaffOnlyChannel(guild, channel, botId)) return null;
   const bot = await freshMember(guild, botId);
   return has(channel, bot, P.ViewChannel, P.SendMessages, P.EmbedLinks) ? channel : null;
 }
 
-module.exports = { freshChannel, freshMember, has, publicText, canRead, administrator, managedChannel, staffDestination };
+module.exports = { freshChannel, freshMember, has, publicText, canRead, administrator, managedChannel, staffDestination, isStaffOnlyChannel };

@@ -14,14 +14,29 @@ const rules = {
   tiktok: /^\w{1,32}$/,
 };
 
+const sourceHints = {
+  youtube: 'Use the 24-character channel ID beginning with UC. A channel handle will not work.',
+  reddit: 'Use the subreddit name without r/ (2–21 letters, numbers or underscores).',
+  bluesky: 'Use the account handle without @, such as name.bsky.social.',
+  steam: 'Enter the numeric Steam app ID, up to 12 digits.',
+  twitch: 'Enter the Twitch login without @ or a URL (2–25 letters, numbers or underscores).',
+  kick: 'Use the Kick channel slug, up to 40 characters.',
+  x: 'Use the numeric X user ID, up to 20 digits.',
+  instagram: 'Use the configured Instagram account alias, up to 32 letters, numbers or underscores.',
+  tiktok: 'Use the configured TikTok account alias, up to 32 letters, numbers or underscores.',
+  rss: 'Use the configured RSS alias from integrations.rss. Do not paste a URL.',
+  podcast: 'Use the configured podcast alias from integrations.rss. Do not paste a URL.',
+};
+
 function validate(kind, account, config) {
-  if (!Object.hasOwn(rules, kind) || !rules[kind].test(account))
-    throw new Error('Invalid source ID or alias.');
+  if (!Object.hasOwn(rules, kind)) throw new Error('Choose a provider from the feed list.');
+  if (typeof account !== 'string' || !rules[kind].test(account)) throw new Error(sourceHints[kind]);
   if (kind === 'rss' || kind === 'podcast') {
     const feeds = config.integrations?.rss || {};
     if (!Object.hasOwn(feeds, account))
       throw new Error('Configure the feed alias in integrations.rss first.');
-    const url = new URL(feeds[account]);
+    let url;
+    try { url = new URL(feeds[account]); } catch { throw new Error('Check the HTTPS URL configured for this feed alias.'); }
     if (url.protocol !== 'https:' || url.username || url.password)
       throw new Error('Feed aliases require an HTTPS URL.');
   }
@@ -62,6 +77,15 @@ function xmlEntries(xml) {
     if (!item) return;
     if (stack.length === depth) {
       if (name === 'title') item.title = text.trim();
+      if (['summary', 'description'].includes(name) && text.trim() && !item.summary)
+        item.summary = text.trim().slice(0, 1200);
+      if (['published', 'pubDate', 'updated'].includes(name) && (name !== 'updated' || item.published == null)) {
+        const date = text.trim();
+        if (date.length <= 80 && /(?:Z|GMT|UTC|[+-]\d{2}:?\d{2})$/i.test(date)) {
+          const time = Date.parse(date);
+          if (Number.isFinite(time) && time >= 0) item.published = time;
+        }
+      }
       if (['guid', 'id'].includes(name)) item.id = text.trim();
       if (name === 'link' && text.trim()) item.url = text.trim();
     } else if (stack.length === depth - 1) {

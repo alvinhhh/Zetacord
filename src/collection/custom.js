@@ -1,5 +1,16 @@
 const { fail } = require('../administration/common');
 const { MessageFlags, EmbedBuilder } = require('discord.js');
+const { number, time } = require('../arcade/format');
+
+const safe = value => String(value ?? '')
+  .replace(/[\p{Cf}\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/gu, '')
+  .replace(/\s+/g, ' ')
+  .trim()
+  .replace(/([\\`*_~|<>\[\]])/g, '\\$1')
+  .replace(/^(#{1,3}|-#|[-+])(?=\s|$)/, '\\$1')
+  .replace(/^([0-9]+)\.(?=\s|$)/, '$1\\.') || '—';
+const label = card => `**${safe(card.name)}** · \`${card.id}\``;
+const pools = { anime: 'Anime', game: 'Games' };
 
 function init(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS card_preferences(guild TEXT,user TEXT,card TEXT,note TEXT,favorite INTEGER DEFAULT 0,points INTEGER DEFAULT 0,PRIMARY KEY(guild,user,card));
@@ -54,10 +65,42 @@ function register(data) {
     );
 }
 const quiet = (content) => ({ content, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+function binder(i, c, action) {
+  const db = c.db, viewer = i.user.id;
+  const who = action === 'view' ? i.options.getUser('member')?.id || viewer : viewer;
+  const [title, table, hint] = {
+    view: ['Character binder', 'card_owners', 'Use \`/collection roll\` and claim a character.'],
+    favorites: ['Favorites', 'card_preferences', 'Use \`/collection favorite\` with a character ID.'],
+    wishes: ['Wishlist', 'card_wishes', 'Find a character with \`/collection find\`, then use \`/collection wish\`.'],
+  }[action];
+  const page = i.options.getInteger('page') || 1;
+  const filter = `FROM ${table} t JOIN cards c ON c.guild IN ('',t.guild) AND c.id=t.card
+    LEFT JOIN card_owners o ON o.guild=t.guild AND o.card=t.card
+    LEFT JOIN card_preferences p ON p.guild=t.guild AND p.user=? AND p.card=t.card
+    WHERE t.guild=? AND t.user=?${action === 'favorites' ? ' AND t.favorite=1' : ''}`;
+  const args = [viewer, i.guildId, who];
+  const count = db.prepare(`SELECT COUNT(*) AS n ${filter}`).get(...args).n;
+  const pages = Math.max(1, Math.ceil(count / 10));
+  const heading = `**${title}**${who === viewer ? '' : ` · <@${who}>`} · ${number(count)} characters`;
+  if (!count) return quiet(`${heading}\n${who === viewer ? hint : 'This member has no claimed characters.'}`);
+  if (page > pages) return quiet(`${heading}\nLast page · \`/collection ${action} page:${pages}\``);
+  const rows = db.prepare(`SELECT c.*, o.user AS owner, p.favorite, p.points ${filter} ORDER BY c.name,c.id LIMIT 10 OFFSET ?`)
+    .all(...args, (page - 1) * 10);
+  const lines = rows.map(r => {
+    const status = action === 'view' ? (r.owner === viewer && r.points ? ` · ${number(r.points)} keys` : '') :
+      ` · ${r.owner === viewer ? 'Owned' : r.owner ? `<@${r.owner}>` : 'Unclaimed'}`;
+    return `${r.favorite && action !== 'favorites' ? '★ ' : ''}${label(r)}${status}\n${safe(r.series)}`;
+  });
+  const next = page < pages ? ` · Next page: ${page + 1}` : '';
+  const embed = new EmbedBuilder().setColor(c.config.client.color).setDescription(lines.join('\n\n'))
+    .setFooter({ text: `Page ${page}/${pages}${next} · /collection detail with an ID` });
+  return { ...quiet(heading), embeds: [embed] };
+}
 function extra(i, c, a, now) {
   const db = c.db,
     g = i.guildId,
     u = i.user.id;
+  if (['view', 'favorites', 'wishes'].includes(a)) return binder(i, c, a);
   if (a === 'leaders') {
     const gems = i.options.getString('by') === 'gems';
     const rows = gems
@@ -73,7 +116,7 @@ function extra(i, c, a, now) {
           .all(g);
     return quiet(
       rows
-        .map((r, k) => k + 1 + '. <@' + r.user + '> · ' + r.n + (gems ? ' gems' : ' characters'))
+          .map((r, k) => k + 1 + '. <@' + r.user + '> · ' + number(r.n) + (gems ? ' gems' : ' characters'))
         .join('\n') || 'No entries.',
     );
   }
@@ -84,11 +127,13 @@ function extra(i, c, a, now) {
         'INSERT INTO card_allowance VALUES(?,?,?) ON CONFLICT(guild,user) DO UPDATE SET day=excluded.day WHERE day<excluded.day',
       )
       .run(g, u, day);
-    if (!change.changes) fail('Daily gems have already been collected.');
+    const next = time((day + 1) * 86400000);
+    if (!change.changes) fail(`Daily gems have already been collected. Next allowance ${next}.`);
     db.prepare(
       'INSERT INTO card_players(guild,user,gems) VALUES(?,?,5) ON CONFLICT(guild,user) DO UPDATE SET gems=gems+5',
     ).run(g, u);
-    return quiet('Collected 5 gems.');
+    const gems = db.prepare('SELECT gems FROM card_players WHERE guild=? AND user=?').get(g, u).gems;
+    return quiet(`Collected 5 gems. Balance · ${number(gems)} gems · Next allowance ${next}.`);
   }
   if (a === 'series') {
     const input = i.options.getString('name')?.trim();
@@ -98,7 +143,7 @@ function extra(i, c, a, now) {
         .all(g, u);
       return quiet(
         rows
-          .map((r) => r.series)
+          .map((r) => safe(r.series))
           .join('\n')
           .slice(0, 1950) || 'No hidden series.',
       );
@@ -115,14 +160,6 @@ function extra(i, c, a, now) {
     db.prepare('INSERT INTO card_series_filter VALUES(?,?,?)').run(g, u, found.series);
     return quiet('Series hidden in your rolls.');
   }
-  if (a === 'favorites') {
-    const rows = db
-      .prepare(
-        "SELECT c.name,c.id FROM card_preferences p JOIN cards c ON c.guild IN ('',p.guild) AND c.id=p.card WHERE p.guild=? AND p.user=? AND p.favorite=1 ORDER BY c.name LIMIT 10 OFFSET ?",
-      )
-      .all(g, u, ((i.options.getInteger('page') || 1) - 1) * 10);
-    return quiet(rows.map((r) => r.name + ' · ' + r.id).join('\n') || 'No favorites on this page.');
-  }
   if (!['detail', 'note', 'favorite'].includes(a)) return null;
   const id = i.options.getString('id', true).toLowerCase();
   const card = db.prepare("SELECT * FROM cards WHERE guild IN ('',?) AND id=?").get(g, id);
@@ -135,7 +172,7 @@ function extra(i, c, a, now) {
     const on = db
       .prepare('SELECT favorite FROM card_preferences WHERE guild=? AND user=? AND card=?')
       .get(g, u, id).favorite;
-    return quiet(on ? 'Added to favorites.' : 'Removed from favorites.');
+    return quiet(`${on ? '★ Added to favorites.' : 'Removed from favorites.'} ${label(card)}\n\`/collection favorites\``);
   }
   if (a === 'note') {
     if (owner !== u) fail('Choose a character you own.');
@@ -152,14 +189,15 @@ function extra(i, c, a, now) {
   const wishes = db.prepare('SELECT COUNT(*) AS n FROM card_wishes WHERE guild=? AND card=?').get(g, id).n;
   const embed = new EmbedBuilder()
     .setColor(c.config.client.color)
-    .setTitle(card.name)
-    .setDescription(card.series)
+    .setAuthor({ name: `${pools[card.pool]} · ${id}` })
+    .setTitle(safe(card.name))
+    .setDescription(safe(card.series))
     .addFields(
-      { name: 'Owner', value: owner ? '<@' + owner + '>' : 'Available' },
-      { name: 'Wishlists', value: String(wishes), inline: true },
-      { name: 'Keys', value: String(prefs?.points || 0), inline: true },
+      { name: 'Owner', value: owner ? '<@' + owner + '>' : 'Unclaimed · Watch for this card in rolls.' },
+      { name: 'Wishlists', value: number(wishes), inline: true },
+      { name: 'Keys', value: number(prefs?.points || 0), inline: true },
     );
-  if (prefs?.note) embed.addFields({ name: 'Owner’s note', value: prefs.note });
+  if (prefs?.note) embed.addFields({ name: 'Owner’s note', value: safe(prefs.note) });
   return { embeds: [embed], flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } };
 }
 function duplicate(db, g, u, card) {
@@ -168,4 +206,4 @@ function duplicate(db, g, u, card) {
   ).run(g, u, card);
   db.prepare('UPDATE card_players SET gems=gems+1 WHERE guild=? AND user=?').run(g, u);
 }
-module.exports = { init, register, extra, duplicate };
+module.exports = { init, register, extra, duplicate, label, safe, pools };

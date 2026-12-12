@@ -4,7 +4,8 @@ const { SlashCommandBuilder, ChannelType, MessageFlags } = require('discord.js')
 const { P, fail, home, bot, noMentions } = require('../automation/safety');
 const { init, atomic, locked, match, expire, live, owned, profile, drills, finish } = require('./store');
 const { fighter, intact, act, TURN_MS } = require('./game');
-const { board } = require('./view');
+const { board, safe } = require('./view');
+const { number, time, bar } = require('../arcade/format');
 const data = new SlashCommandBuilder().setName('arena').setDescription('Train collection characters and challenge another member').setDMPermission(false)
   .addSubcommand(s => s.setName('select').setDescription('Select a character you currently own').addStringOption(o => o.setName('id').setDescription('Collection character ID').setRequired(true).setMaxLength(32)))
   .addSubcommand(s => s.setName('profile').setDescription('Show selection, training and arena record').addUserOption(o => o.setName('member').setDescription('Member')))
@@ -77,14 +78,24 @@ async function execute(i, context) {
     await member(i.guild, i.user.id, c);
     if (action === 'rankings') {
       const rows = db.prepare('SELECT * FROM arena_rankings WHERE guild=? ORDER BY points DESC,wins DESC,user LIMIT 10').all(i.guildId);
-      return brief(i, rows.map((r, n) => `${n + 1}. <@${r.user}> · ${r.points} points · ${r.wins}W ${r.losses}L ${r.draws}D`).join('\n') || 'No ranked arena matches.');
+      return brief(i, rows.length ? ['**Arena rankings** · 3 points per win · 1 per draw',
+        ...rows.map((r, n) => `${n + 1}. <@${r.user}> · **${number(r.points)}** · ${number(r.wins)}W ${number(r.losses)}L ${number(r.draws)}D`)].join('\n') :
+        'No ranked arena matches. Select a character with \`/arena select\` and invite a player with \`/arena challenge\`.');
     }
     if (action === 'profile') {
       const user = i.options.getUser('member')?.id ?? i.user.id, p = profile(db, i.guildId, user), card = p?.card && owned(db, i.guildId, user, p.card);
       const training = card ? drills(db, i.guildId, user, card.id) : null;
       const keys = card ? db.prepare('SELECT points FROM card_preferences WHERE guild=? AND user=? AND card=?').get(i.guildId, user, card.id)?.points ?? 0 : 0;
       const rank = db.prepare('SELECT * FROM arena_rankings WHERE guild=? AND user=?').get(i.guildId, user);
-      return brief(i, `<@${user}>\nSelected: ${card ? `${card.name} (${card.id})` : 'None currently owned'}${card ? `\nTraining: ${training.drills}/20 · Next drill: ${training.train_at > now ? `<t:${Math.ceil(training.train_at / 1000)}:R>` : 'Ready'}\nCollection keys: ${Math.max(0, Number(keys) || 0)} (unchanged by arena)` : ''}\nArena: ${rank?.points ?? 0} points · ${rank?.wins ?? 0}W ${rank?.losses ?? 0}L ${rank?.draws ?? 0}D`);
+      const lines = [`**Arena profile** · <@${user}>`];
+      if (card) {
+        const stats = fighter(card, training.drills);
+        const next = training.drills >= 20 ? 'Training complete' : training.train_at > now ? `Next drill ${time(training.train_at)}` : 'Drill ready';
+        lines.push(`**${safe(card.name)}** · \`${card.id}\` · ${stats.max} HP · ${stats.power} power`,
+          `${bar(training.drills, 20)} ${training.drills}/20 drills · ${next}`, `Collection keys: ${number(Math.max(0, Number(keys) || 0))}`);
+      } else lines.push('No owned character selected. Use an ID from \`/collection view\` with \`/arena select\`.');
+      lines.push(`${number(rank?.points ?? 0)} points · ${number(rank?.wins ?? 0)}W ${number(rank?.losses ?? 0)}L ${number(rank?.draws ?? 0)}D`);
+      return brief(i, lines.join('\n'));
     }
     if (action === 'select') {
       const id = i.options.getString('id').toLowerCase();
@@ -92,7 +103,7 @@ async function execute(i, context) {
         if (live(db, i.guildId, i.user.id, now)) fail('Finish or decline your current match before changing selection.');
         if (!owned(db, i.guildId, i.user.id, id)) fail('Select a character you currently own in this server.');
         db.prepare('INSERT INTO arena_profiles(guild,user,card) VALUES(?,?,?) ON CONFLICT(guild,user) DO UPDATE SET card=excluded.card').run(i.guildId, i.user.id, id);
-        return `Selected ${id}.`;
+        return `Selected \`${id}\`. Train with \`/arena train\` or invite another player with \`/arena challenge\`.`;
       });
       return brief(i, reply);
     }
@@ -105,7 +116,9 @@ async function execute(i, context) {
         db.prepare('INSERT INTO arena_training(guild,user,card,drills,train_at) VALUES(?,?,?,1,?) ON CONFLICT(guild,user,card) DO UPDATE SET drills=drills+1,train_at=excluded.train_at').run(i.guildId, i.user.id, card.id, now + 3600000);
         return training.drills + 1;
       });
-      return brief(i, `Drill complete. Training ${result}/20. Collection gems and keys unchanged.`);
+      const stats = fighter({ name: '' }, result);
+      const next = result === 20 ? 'Training complete.' : `${4 - result % 4} more drill${result % 4 === 3 ? '' : 's'} to +1 power.`;
+      return brief(i, `**Drill complete** · ${bar(result, 20)} ${result}/20\n${stats.max} HP · ${stats.power} power · ${next}`);
     }
     if (action === 'challenge') {
       const target = i.options.getUser('member', true);

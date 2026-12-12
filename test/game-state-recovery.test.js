@@ -312,3 +312,118 @@ test('a delivery that crosses the arena deadline disables the unbound public boa
   assert.equal(f.current().message, null);
   assert.deepEqual(disabled, [{ components: [] }]);
 });
+
+test('filtered roll cards keep honest draw odds, a claim deadline and the original roll allowance on replay', async t => {
+  const f = fixture(t);
+  t.mock.method(Date, 'now', () => 1000);
+  f.db.prepare("DELETE FROM cards WHERE pool='anime' AND id<>'kiki'").run();
+  const usage = f.interaction('roll', { pool: 'anime' });
+  await runCollection(f, usage);
+  const first = f.events.at(-1)[1], embed = first.embeds[0].toJSON();
+  assert.match(embed.author.name, /Anime · 1 in 1/);
+  assert.match(embed.fields[0].value, /Available to claim.*<t:121:R>/);
+  assert.match(embed.fields[1].value, /9\/10 left.*<t:3601:R>/);
+  assert.deepEqual(first.allowedMentions, { parse: [] });
+  const id = first.components[0].components[0].custom_id;
+  assert.equal(id, `collect:claim:${usage.id}`);
+  const click = { ...f.interaction('roll'), customId: id, message: { embeds: first.embeds } };
+  await collection.component(click, f.context);
+  const claimed = f.events.at(-1)[1];
+  assert.deepEqual(claimed.components, []);
+  assert.match(claimed.embeds[0].toJSON().fields[0].value, /Claimed by/);
+  assert.doesNotMatch(JSON.stringify(claimed), /Available to claim/);
+  await collection.component(click, f.context);
+  assert.deepEqual(f.events.at(-1)[1], claimed);
+  await runCollection(f, usage);
+  assert.deepEqual(f.events.at(-1)[1].embeds[0].toJSON(), embed);
+  const duplicate = f.interaction('roll', { pool: 'anime' });
+  await runCollection(f, duplicate);
+  assert.match(JSON.stringify(f.events.at(-1)[1]), /Duplicate.*\+1 character key.*\+1 gem/);
+  assert.equal(f.events.at(-1)[1].components, undefined);
+  await runCollection(f, duplicate);
+  assert.equal(f.db.prepare('SELECT gems FROM card_players WHERE user=?').get(ids.a).gems, 1);
+  await runCollection(f, f.interaction('profile'));
+  assert.match(f.events.at(-1)[1].content, /8\/10 rolls.*<t:3601:R>.*\nNext claim · <t:3601:R>/);
+});
+
+test('binder pages show personal favorites and keys with bounded names, and distinguish unclaimed wishes', async t => {
+  const f = fixture(t);
+  const call = async (action, args, page = 1) => {
+    const i = f.interaction(action, { member: ids.a, ...args });
+    i.options.getInteger = () => page;
+    await runCollection(f, i);
+    const payload = f.events.at(-1)[1];
+    assert.equal(payload.flags, 64); assert.deepEqual(payload.allowedMentions, { parse: [] });
+    return payload;
+  };
+  await call('favorite', { id: 'test-a' });
+  f.db.prepare('UPDATE card_preferences SET points=3 WHERE user=? AND card=?').run(ids.a, 'test-a');
+  const binder = await call('view');
+  assert.match(binder.embeds[0].toJSON().description, /★ .*test-a.*3 keys/);
+  assert.match((await call('favorites')).embeds[0].toJSON().description, /test-a.*Owned/);
+  await call('wish', { id: 'kiki' });
+  assert.match((await call('wishes')).embeds[0].toJSON().description, /kiki.*Unclaimed/);
+  await call('favorite', { id: 'test-a' });
+  assert.match((await call('favorites')).content, /\/collection favorite/);
+  for (let index = 0; index < 12; index++) {
+    const id = `long-${index}`;
+    f.db.prepare('INSERT INTO cards VALUES(?,?,?,?,?)').run(ids.guild, id, '*'.repeat(64), '_'.repeat(64), 'game');
+    f.db.prepare('INSERT INTO card_owners VALUES(?,?,?)').run(ids.guild, id, ids.a);
+  }
+  const page = (await call('view')).embeds[0].toJSON();
+  assert.ok(page.description.length < 4096); assert.match(page.footer.text, /Page 1\/2/);
+  assert.match((await call('view', {}, 2)).embeds[0].toJSON().footer.text, /Page 2\/2/);
+  assert.match((await call('view', {}, 3)).content, /Last page/);
+  assert.match((await call('detail', { id: 'test-a' })).embeds[0].toJSON().author.name, /Games.*test-a/);
+});
+
+test('trade offer names both sides for the recipient, then removes controls and reports the actual transfer once', async t => {
+  const f = fixture(t), request = f.interaction('trade', { give: 'test-a', receive: 'test-b' });
+  await runCollection(f, request);
+  const offer = f.events.at(-1)[1];
+  assert.match(offer.content, /Offer ends <t:\d+:R>/);
+  assert.deepEqual(offer.allowedMentions.users, [ids.b]);
+  assert.equal(offer.embeds[0].fields[0].name, 'You give');
+  assert.match(offer.embeds[0].fields[0].value, /test-b/);
+  assert.match(offer.embeds[0].fields[1].value, /test-a/);
+  const accept = { ...f.interaction('trade'), customId: `collect:trade:${request.id}`, user: { id: ids.b } };
+  await assert.rejects(collection.component({ ...accept, user: { id: ids.a } }, f.context), /trade partner/);
+  await collection.component(accept, f.context);
+  const receipt = f.events.at(-1)[1];
+  assert.match(receipt.content, new RegExp(`${ids.b}> received .*test-a.*\n.*${ids.a}> received .*test-b`));
+  assert.deepEqual(receipt.components, []); assert.deepEqual(receipt.embeds, []);
+  await collection.component(accept, f.context);
+  assert.deepEqual(f.events.at(-1)[1], receipt);
+  assert.equal(f.db.prepare('SELECT user FROM card_owners WHERE card=?').get('test-b').user, ids.a);
+});
+
+test('restricted public channels keep both trade terms and roll controls without uploading artwork', async t => {
+  const f = fixture(t);
+  const trade = f.interaction('trade', { give: 'test-a', receive: 'test-b' });
+  trade.appPermissions = new PermissionsBitField(P.SendMessages);
+  await runCollection(f, trade);
+  const text = f.events.at(-1)[1];
+  assert.equal(text.embeds, undefined);
+  assert.match(text.content, /You give.*test-b.*\n.*You receive.*test-a/);
+  assert.deepEqual(text.allowedMentions.users, [ids.b]);
+  assert.equal(text.components[0].components[0].custom_id, `collect:trade:${trade.id}`);
+  f.db.prepare("DELETE FROM cards WHERE pool='anime' AND id<>'kiki'").run();
+  f.db.prepare("INSERT INTO card_artwork VALUES(?, 'kiki', 'png', ?)").run(ids.guild, Buffer.from('image'));
+  const roll = f.interaction('roll', { pool: 'anime' });
+  roll.appPermissions = new PermissionsBitField(P.SendMessages);
+  await runCollection(f, roll);
+  const plain = f.events.at(-1)[1];
+  assert.equal(plain.files, undefined); assert.equal(plain.embeds, undefined);
+  assert.match(plain.content, /kiki[\s\S]*Available to claim/);
+  assert.equal(plain.components[0].components[0].custom_id, `collect:claim:${roll.id}`);
+  roll.appPermissions = new PermissionsBitField([P.SendMessages, P.EmbedLinks]);
+  await runCollection(f, roll);
+  const noArt = f.events.at(-1)[1];
+  assert.equal(noArt.files, undefined); assert.equal(noArt.embeds[0].image, undefined);
+  roll.appPermissions = new PermissionsBitField(P.Administrator);
+  await runCollection(f, roll);
+  const art = f.events.at(-1)[1];
+  assert.equal(art.files.length, 1);
+  assert.equal(art.embeds[0].toJSON().image.url, 'attachment://character.png');
+  assert.equal(f.db.prepare('SELECT rolls FROM card_players WHERE user=?').get(ids.a).rolls, 1);
+});

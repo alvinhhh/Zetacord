@@ -79,6 +79,14 @@ test('all four ticket types create private channels with owner, support and bot 
     for (const id of [f.actor.id, f.support.id, f.bot.id]) assert.ok(payload.permissionOverwrites.find(entry => entry.id === id).allow.includes(P.ViewChannel));
     const control = f.events.find(event => event[0] === 'send')[1].components[0].toJSON().components[0];
     assert.equal(control.custom_id, `zeta:ticket:close:${f.ticket.id}`);
+    assert.match(control.label, /Close ticket.*Staff/);
+    const intro = f.events.find(event => event[0] === 'send')[1];
+    assert.deepEqual(intro.allowedMentions, { parse: [], users: [ids.actor], roles: [ids.support] });
+    const card = intro.embeds[0].toJSON();
+    assert.match(card.description, /Minecraft username.*\n\n.*Staff.*transcript.*deletes this channel/);
+    if (kind === 'purchase') assert.match(card.description, /transaction ID.*card numbers/);
+    assert.ok(card.footer.text.includes(ids.ticket));
+    assert.ok(f.events.at(-1)[1].content.includes(ids.ticket));
   }
 });
 
@@ -201,6 +209,14 @@ test('closure paginates history, logs the transcript chronologically, then delet
   assert.ok(body.indexOf('Message 1\n') < body.indexOf('Message 205\n'));
   assert.ok(f.events.findIndex(event => event[0] === 'log-send') < f.events.findIndex(event => event[0] === 'delete'));
   assert.equal(f.events.find(event => event[0] === 'log-edit')[1].embeds[0].toJSON().title, 'Ticket Closed');
+  const original = upload.embeds[0].toJSON();
+  assert.equal(original.title, 'Ticket Closure Requested');
+  assert.match(original.description, /205 messages.*<t:\d+:f> \(<t:\d+:R>\)/);
+  assert.equal(original.fields[1].name, 'Requested by');
+  assert.equal(f.events.find(event => event[0] === 'log-edit')[1].embeds[0].toJSON().fields[1].name, 'Closed by');
+  assert.match(f.events.at(-1)[1].content, /205 messages/);
+  assert.ok(f.events.at(-1)[1].content.includes(ids.ticket));
+  assert.ok(!f.events.at(-1)[1].content.includes(ids.logs));
   assert.deepEqual(upload.allowedMentions, { parse: [] });
 });
 
@@ -392,6 +408,8 @@ test('close buttons reauthorize both modal display and modal submission', async 
   assert.equal(await tickets.component(f.interaction, f.context), true);
   const modal = f.events.find(event => event[0] === 'modal')[1];
   assert.equal(modal.custom_id, `zeta:ticket:close-submit:${f.ticket.id}`);
+  assert.match(modal.title, /Save transcript and close ticket/);
+  assert.match(modal.components[0].components[0].placeholder, /saves a transcript and deletes this channel/);
   f.interaction.customId = modal.custom_id;
   f.interaction.fields = { getTextInputValue: () => 'Resolved' };
   f.actor.permissions = new PermissionsBitField();
@@ -448,4 +466,81 @@ test('ticket panel posting is administrator-only and targets the configured chan
   await tickets.commands[1].execute(f.interaction, f.context);
   const panel = f.events.find(event => event[0] === 'send')[1];
   assert.equal(panel.components[0].toJSON().components.length, 4);
+  assert.match(panel.embeds[0].toJSON().description, /private channel.*attachments/);
+  assert.deepEqual(panel.allowedMentions, { parse: [] });
+  assert.ok(f.events.at(-1)[1].content.includes(ids.panel));
+});
+
+test('ticket changes show actor, affected channel, access outcome and literal reasons', async () => {
+  const f = fixture();
+  f.actor.permissions = new PermissionsBitField(P.Administrator);
+  Object.assign(f.options, { user: f.subject.user, name: '**renamed**', reason: '||private|| <@123>\n# heading' });
+  for (const action of ['add', 'remove', 'stafflock', 'rename']) {
+    if (action === 'rename') delete f.options.reason;
+    await run(f, action);
+    const payload = f.events.at(-2)[1], ack = f.events.at(-1)[1];
+    assert.deepEqual(payload.allowedMentions, { parse: [] });
+    assert.deepEqual(ack.allowedMentions, { parse: [] });
+    const card = payload.embeds[0].toJSON();
+    assert.equal(card.description, ack.content);
+    assert.ok(card.description.includes(ids.ticket));
+    assert.ok(card.fields[0].value.includes(ids.actor));
+    if (action === 'rename') {
+      assert.ok(card.description.includes('ticket-test'));
+      assert.ok(card.description.includes('\\*\\*renamed'));
+      assert.equal(card.fields.length, 1);
+    } else {
+      assert.doesNotMatch(card.fields[1].value, /\|\|private|<@123>|\n# /);
+      assert.ok(card.description.includes(action === 'stafflock' ? ids.support : ids.user));
+    }
+    if (action === 'add') assert.match(ack.content, /earlier messages/);
+    if (action === 'stafflock') assert.match(ack.content, /Administrators.*still allow access/);
+  }
+});
+
+test('ticket staff actions reject blank reasons before mutating and distinguish notice failures', async () => {
+  const f = fixture();
+  f.actor.permissions = new PermissionsBitField(P.Administrator);
+  Object.assign(f.options, { user: f.subject.user, reason: '   ' });
+  for (const action of ['add', 'remove', 'stafflock', 'close']) await assert.rejects(run(f, action), /reason/);
+  assert.equal(f.events.some(([event]) => ['overwrite', 'log-send', 'delete'].includes(event)), false);
+  f.options.reason = 'Approved';
+  f.ticket.send = async () => { throw new Error('private ticket detail'); };
+  await run(f, 'add');
+  assert.equal(f.events.filter(([event]) => event === 'overwrite').length, 1);
+  assert.match(f.events.at(-1)[1].content, /change succeeded.*ticket notice/);
+  assert.doesNotMatch(f.events.at(-1)[1].content, /private ticket detail/);
+});
+
+test('closure keeps reasons in staff logs and returns safe actionable errors for unavailable infrastructure', async () => {
+  const f = fixture(); f.options.reason = '**reason** @everyone <t:123:f>'; f.addMessage(1, 'private content');
+  await run(f, 'close');
+  const record = f.events.find(([event]) => event === 'log-send')[1].embeds[0].toJSON();
+  assert.doesNotMatch(record.fields.find(field => field.name === 'Reason').value, /\*\*reason|@everyone|<t:123:f>/);
+  assert.match(record.description, /1 message ·/);
+  assert.doesNotMatch(f.events.at(-1)[1].content, /reason|private content|@everyone/);
+  for (const mode of ['read', 'upload', 'delete', 'config']) {
+    const fixtureCase = fixture(); fixtureCase.options.reason = 'Resolved';
+    const reject = async () => { throw new Error('private backend detail'); };
+    if (mode === 'read') fixtureCase.ticket.messages.fetch = reject;
+    if (mode === 'upload') fixtureCase.logs.send = reject;
+    if (mode === 'delete') fixtureCase.ticket.delete = reject;
+    if (mode === 'config') delete fixtureCase.context.config.channel.ticketlogs;
+    await assert.rejects(run(fixtureCase, 'close'), error => {
+      assert.equal(error.expose, true);
+      assert.doesNotMatch(error.message, /private backend detail/);
+      assert.match(error.message, { read: /Read Message History/, upload: /Attach Files/, delete: /transcript was saved/, config: /channel\.ticketlogs/ }[mode]);
+      return true;
+    });
+    assert.ok(fixtureCase.channels.has(ids.ticket));
+  }
+});
+
+test('a failed staff lock update reports partial access changes without confirming success', async () => {
+  const f = fixture(); f.actor.permissions = new PermissionsBitField(P.Administrator); f.options.reason = 'Review';
+  f.ticket.permissionOverwrites.cache.set(ids.user, { id: ids.user, type: 1, allow: new PermissionsBitField(P.ViewChannel) });
+  f.guild.members.fetch = async () => { throw new Error('private backend detail'); };
+  await assert.rejects(run(f, 'stafflock'), /Partial staff lock.*Review channel permissions/);
+  assert.deepEqual(f.events.filter(([event]) => event === 'overwrite').map(([, id]) => id), [ids.support]);
+  assert.equal(f.events.filter(([event]) => event === 'send').length, 0);
 });

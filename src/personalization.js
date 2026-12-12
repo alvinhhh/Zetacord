@@ -1,7 +1,8 @@
 const { createCanvas } = require('@napi-rs/canvas');
 const { SlashCommandBuilder, PermissionFlagsBits, MessageFlags, GatewayIntentBits } = require('discord.js');
 const { fail, permitted } = require('./administration/common');
-const { rank } = require('./engagement/store');
+const { rank, progress } = require('./engagement/store');
+const { number, clip, clean } = require('./engagement/display');
 
 const hex = /^#[0-9a-f]{6}$/i;
 const defaults = { background: '#192536', accent: '#92D6CC' };
@@ -29,37 +30,104 @@ function ready(client, { db, config }) {
   );
 }
 
-function contrast(background) {
+function luminance(background) {
   const rgb = background
     .slice(1)
     .match(/../g)
     .map((v) => parseInt(v, 16) / 255);
   const linear = rgb.map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
-  const light = linear[0] * 0.2126 + linear[1] * 0.7152 + linear[2] * 0.0722;
-  return light > 0.179 ? '#000000' : '#FFFFFF';
+  return linear[0] * 0.2126 + linear[1] * 0.7152 + linear[2] * 0.0722;
 }
 
-function renderCard(name, data, style) {
-  const canvas = createCanvas(800, 256);
+function contrast(color) {
+  return luminance(color) > 0.179 ? '#000000' : '#FFFFFF';
+}
+
+function rounded(ctx, x, y, width, height, color) {
+  ctx.beginPath();
+  ctx.roundRect(x, y, width, height, Math.min(width, height) / 2);
+  ctx.fillStyle = color;
+  ctx.fill();
+}
+
+// Measure the ink as well as the advance. Accents, emoji and italic glyphs can
+// extend beyond the nominal text box. Never squeeze or split a grapheme.
+function label(ctx, value, x, center, width, height, size, minimum, weight = 'bold', right = false) {
+  const text = String(value).replace(/[\u202a-\u202e\u2066-\u2069]/gu, '').replace(/\s+/gu, ' ').trim() || '…';
+  const measure = candidate => {
+    const m = ctx.measureText(candidate);
+    const left = Math.max(0, m.actualBoundingBoxLeft);
+    return { left, width: left + Math.max(m.width, m.actualBoundingBoxRight),
+      top: m.actualBoundingBoxAscent, height: m.actualBoundingBoxAscent + m.actualBoundingBoxDescent };
+  };
+  let shown = text;
+  for (let px = size; ; px = Math.max(minimum, px - 2)) {
+    ctx.font = `${weight} ${px}px "Helvetica Neue", Arial, sans-serif`;
+    const fits = str => {
+      const box = measure(str);
+      return box.width <= width && box.height <= height;
+    };
+    if (fits(shown)) break;
+    if (px > minimum) continue;
+    let low = 1, high = text.length;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      if (fits(clip(text, mid))) low = mid;
+      else high = mid - 1;
+    }
+    shown = low === text.length ? '…' : clip(text, low);
+    break;
+  }
+  const box = measure(shown);
+  ctx.fillText(shown, x + box.left + (right ? width - box.width : 0), Math.round(center + box.top - box.height / 2));
+}
+
+function cardBase(style, height) {
+  const canvas = createCanvas(800, height);
   const ctx = canvas.getContext('2d');
+  const ink = contrast(style.background);
+  const lights = [luminance(style.background), luminance(style.accent)].sort((a, b) => a - b);
+  const accent = (lights[1] + 0.05) / (lights[0] + 0.05) >= 3 ? style.accent : ink;
   ctx.fillStyle = style.background;
-  ctx.fillRect(0, 0, 800, 256);
-  ctx.fillStyle = style.accent;
-  ctx.fillRect(0, 0, 12, 256);
-  ctx.fillStyle = contrast(style.background);
-  ctx.font = '24px sans-serif';
-  ctx.fillText('RANK ' + data.position + '     LEVEL ' + data.level, 42, 50);
-  ctx.font = 'bold 46px sans-serif';
-  ctx.fillText(name, 42, 121, 710);
-  ctx.font = '21px sans-serif';
-  ctx.fillText(data.xp.toLocaleString('en-US') + ' / ' + data.next.toLocaleString('en-US') + ' XP', 42, 178);
-  const floor = 100 * data.level ** 2;
-  const fraction = Math.max(0, Math.min(1, (data.xp - floor) / (data.next - floor)));
-  ctx.fillRect(42, 199, 716, 16);
-  ctx.fillStyle = style.background;
-  ctx.fillRect(44, 201, 712, 12);
-  ctx.fillStyle = style.accent;
-  ctx.fillRect(44, 201, Math.round(712 * fraction), 12);
+  ctx.fillRect(0, 0, 800, height);
+  ctx.save();
+  ctx.globalAlpha = 0.09;
+  ctx.strokeStyle = style.accent;
+  ctx.lineWidth = 3;
+  for (let r = 58; r <= 310; r += 36) {
+    ctx.beginPath();
+    ctx.arc(792, -110, r, 0, Math.PI);
+    ctx.stroke();
+  }
+  ctx.restore();
+  ctx.fillStyle = ink;
+  return { canvas, ctx, ink, accent };
+}
+
+function renderCard(name, data, style = defaults) {
+  const { canvas, ctx, ink, accent } = cardBase(style, 256);
+  const { remaining, fraction, toCap } = progress(data);
+  const goal = toCap ? 'cap' : `level ${number(data.level + 1)}`;
+  for (let n = 0; n < 3; n++) rounded(ctx, 38 + n * 9, 46 - n * 6, 6, 10 + n * 6, accent);
+  ctx.fillStyle = ink;
+  label(ctx, `Level ${number(data.level)}`, 77, 44, 290, 30, 24, 18);
+  const rankText = `Rank #${number(data.position)}`;
+  ctx.font = 'bold 21px "Helvetica Neue", Arial, sans-serif';
+  const badge = Math.min(330, Math.ceil(ctx.measureText(rankText).width) + 36);
+  rounded(ctx, 762 - badge, 23, badge, 42, style.accent);
+  ctx.fillStyle = contrast(style.accent);
+  label(ctx, rankText, 780 - badge, 44, badge - 36, 26, 21, 16);
+  ctx.fillStyle = ink;
+  label(ctx, name, 38, 110, 724, 66, 54, 34);
+  label(ctx, `${number(data.xp)} XP`, 38, 175, 290, 30, 24, 18);
+  label(ctx, remaining ? `${number(remaining)} XP to ${goal}` : 'XP cap reached', 346, 175, 416, 30, 22, 18, 'normal', true);
+  ctx.globalAlpha = 0.19;
+  rounded(ctx, 38, 204, 724, 18, ink);
+  ctx.globalAlpha = 1;
+  if (fraction > 0) {
+    ctx.clip();
+    rounded(ctx, 38, 204, Math.max(1, Math.round(724 * fraction)), 18, accent);
+  }
   return canvas.toBuffer('image/png');
 }
 
@@ -85,27 +153,34 @@ const rankcard = new SlashCommandBuilder()
   );
 
 async function showCard(i, { db }) {
-  if (i.options.getSubcommand() === 'style') {
+  const styling = i.options.getSubcommand() === 'style';
+  if (styling) {
     const bg = i.options.getString('background', true),
       accent = i.options.getString('accent', true);
-    if (!hex.test(bg) || !hex.test(accent)) fail('Use six-digit hex colors such as #192536.');
+    if (!hex.test(bg)) fail('Use a six-digit background color such as #192536.');
+    if (!hex.test(accent)) fail('Use a six-digit accent color such as #92D6CC.');
     db.prepare(
       'INSERT INTO rankcard_styles VALUES(?,?,?,?) ON CONFLICT(guild,user) DO UPDATE SET background=excluded.background,accent=excluded.accent',
     ).run(i.guildId, i.user.id, bg, accent);
-    return i.reply({ content: 'Rank card colors saved.', flags: MessageFlags.Ephemeral });
   }
-  const target = i.options.getUser('member') ? i.options.getMember('member') : i.member;
+  const target = !styling && i.options.getUser('member') ? i.options.getMember('member') : i.member;
   if (!target) fail('Choose a member of this server.');
   const data = rank(db, i.guildId, target.id);
-  if (!data.opted_in) fail('This member has not joined the XP leaderboard.');
+  if (styling && !data.opted_in)
+    return i.reply({ content: 'Colors saved. Use `/xp enroll` to join the leaderboard and view your card with `/rankcard show`.',
+      flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+  if (!data.opted_in) fail(target.id === i.user?.id ? 'You have not joined the XP leaderboard. Use `/xp enroll` to create a rank card.' : 'This member has not joined the XP leaderboard.');
   const style =
     db.prepare('SELECT * FROM rankcard_styles WHERE guild=? AND user=?').get(i.guildId, target.id) ??
     defaults;
-  const description =
-    target.displayName + ' · Rank ' + data.position + ' · Level ' + data.level + ' · ' + data.xp + ' XP';
+  const { remaining, toCap } = progress(data);
+  const description = `${target.displayName} · Rank ${number(data.position)} · Level ${number(data.level)} · ${number(data.xp)} XP · ` +
+    (remaining ? `${number(remaining)} XP to ${toCap ? 'the cap' : 'the next level'}` : 'XP cap reached');
   await i.reply({
+    ...(styling ? { content: 'Rank card colors saved.' } : {}),
     files: [{ attachment: renderCard(target.displayName, data, style), name: 'rank.png', description }],
     flags: MessageFlags.Ephemeral,
+    allowedMentions: { parse: [] },
   });
 }
 
@@ -158,19 +233,13 @@ appearance.addSubcommand((s) =>
 function welcomeCard(db, member) {
   const style = db?.prepare('SELECT * FROM welcome_styles WHERE guild=?').get(member.guild.id);
   if (!style) return null;
-  const canvas = createCanvas(800, 240),
-    ctx = canvas.getContext('2d');
-  ctx.fillStyle = style.background;
-  ctx.fillRect(0, 0, 800, 240);
-  ctx.fillStyle = style.accent;
-  ctx.fillRect(0, 0, 12, 240);
-  ctx.fillStyle = contrast(style.background);
-  ctx.font = '24px sans-serif';
-  ctx.fillText(member.guild.name, 42, 55, 712);
-  ctx.font = 'bold 48px sans-serif';
-  ctx.fillText(member.displayName, 42, 133, 712);
-  ctx.font = '23px sans-serif';
-  ctx.fillText('Member ' + Number(member.guild.memberCount).toLocaleString('en-US'), 42, 192);
+  const { canvas, ctx, ink, accent } = cardBase(style, 240);
+  label(ctx, `Welcome to ${member.guild.name}`, 38, 46, 724, 34, 26, 20);
+  label(ctx, member.displayName, 38, 118, 724, 76, 58, 34);
+  rounded(ctx, 38, 189, 34, 6, accent);
+  ctx.fillStyle = ink;
+  const count = Number(member.guild.memberCount);
+  label(ctx, Number.isSafeInteger(count) && count > 0 ? `Member #${number(count)}` : 'New member', 85, 192, 650, 30, 23, 18, 'normal');
   return {
     attachment: canvas.toBuffer('image/png'),
     name: 'welcome.png',
@@ -183,12 +252,13 @@ async function changeAppearance(i, c) {
   if (action === 'welcome') {
     if (!i.options.getBoolean('enabled', true)) {
       c.db.prepare('DELETE FROM welcome_styles WHERE guild=?').run(i.guildId);
-      return i.reply({ content: 'Welcome cards disabled.', flags: MessageFlags.Ephemeral });
+      return i.reply({ content: 'Welcome cards disabled.', flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
     }
     if (!c.config.channel.welcome) fail('Configure channel.welcome first.');
     const bg = i.options.getString('background') || defaults.background,
       accent = i.options.getString('accent') || defaults.accent;
-    if (!hex.test(bg) || !hex.test(accent)) fail('Use six-digit hex colors.');
+    if (!hex.test(bg)) fail('Use a six-digit background color such as #192536.');
+    if (!hex.test(accent)) fail('Use a six-digit accent color such as #92D6CC.');
     c.db
       .prepare(
         'INSERT INTO welcome_styles VALUES(?,?,?) ON CONFLICT(guild) DO UPDATE SET background=excluded.background,accent=excluded.accent',
@@ -198,6 +268,7 @@ async function changeAppearance(i, c) {
       content: 'Welcome card enabled.',
       files: [welcomeCard(c.db, i.member)],
       flags: MessageFlags.Ephemeral,
+      allowedMentions: { parse: [] },
     });
   }
   if (action === 'settings') {
@@ -207,11 +278,9 @@ async function changeAppearance(i, c) {
     if (prefix === null && color === null && activity === null)
       fail('Choose a prefix, color or activity to update.');
     if (prefix === 'off') prefix = '';
-    if (
-      prefix &&
-      (/\s|[<@>\/]/.test(prefix) || !c.client.options.intents.has(GatewayIntentBits.MessageContent))
-    )
-      fail('Use a prefix without spaces or mentions and enable Message Content.');
+    if (prefix && /[\s<@>\/]/.test(prefix)) fail('Choose a prefix without spaces, slashes, @ or angle brackets.');
+    if (prefix && !c.client.options.intents.has(GatewayIntentBits.MessageContent))
+      fail('Prefix shortcuts require the Message Content intent. Use slash commands until the bot operator enables it.');
     if (color !== null && !hex.test(color)) fail('Use a six-digit hex color such as #5865F2.');
     c.db
       .prepare(
@@ -220,19 +289,21 @@ async function changeAppearance(i, c) {
       )
       .run(i.guildId, color, prefix, activity);
     applyAppearance(c.client, c.config, { prefix, color, activity });
-    return i.reply({ content: 'Settings saved.', flags: MessageFlags.Ephemeral });
+    const changes = [prefix !== null && (prefix ? `Prefix · **${clean(prefix)}**` : 'Prefix shortcuts off'),
+      color && `Embed color · ${color}`, activity !== null && `Activity · ${clean(activity || '/help')}`];
+    return i.reply({ content: changes.filter(Boolean).join('\n'), flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
   }
   await i.deferReply({ flags: MessageFlags.Ephemeral });
   if (action === 'nickname') {
     await i.guild.members.me.setNickname(i.options.getString('name', true));
-    return i.editReply('Nickname updated.');
+    return i.editReply({ content: 'Nickname updated.', allowedMentions: { parse: [] } });
   }
   if (i.user.id !== c.config.client.owner) fail('Only the configured bot owner can edit account images.');
   const file = i.options.getAttachment('image', true);
   const { bytes: image } = await require('./attachments').readImage(file, 5);
   if (i.options.getString('kind', true) === 'avatar') await c.client.user.setAvatar(image);
   else await c.client.user.setBanner(image);
-  await i.editReply('Profile image updated.');
+  await i.editReply({ content: 'Profile image updated.', allowedMentions: { parse: [] } });
 }
 module.exports = {
   init,

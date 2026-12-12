@@ -1,6 +1,8 @@
 'use strict';
 
 const { PermissionFlagsBits: P } = require('discord.js');
+const { clip } = require('../administration/display');
+const { permissionName } = require('../administration/common');
 
 class ModerationError extends Error {
   constructor(message) {
@@ -14,12 +16,26 @@ const MAX_TIMEOUT = 28 * 24 * 60 * 60 * 1000;
 const MAX_ROLE_MUTE = 365 * 24 * 60 * 60 * 1000;
 
 function parseDuration(value, maximum = MAX_ROLE_MUTE) {
-  const match = /^(\d+(?:\.\d+)?)\s*(s|m|h|d|w)$/i.exec(String(value).trim());
+  const input = String(value).trim().toLowerCase();
   const units = { s: 1000, m: 60000, h: 3600000, d: 86400000, w: 604800000 };
-  const duration = match && Number(match[1]) * units[match[2].toLowerCase()];
-  if (!Number.isSafeInteger(duration) || duration < 1000 || duration > maximum) {
-    throw new ModerationError(`Enter a duration from 1s to ${Math.floor(maximum / 86400000)}d, such as 30m or 2h.`);
+  const invalid = () => new ModerationError(`Enter a duration from 1s to ${Math.floor(maximum / 86400000)}d. Use w, d, h, m or s in descending order, like 1h 30m or 45s. Only the last unit can have decimals.`);
+  if (input.length > 20) throw invalid();
+  const part = /(\d+(?:\.\d+)?)\s*([smhdw])\s*/y;
+  let duration = 0, previousUnit = Infinity;
+  while (part.lastIndex < input.length) {
+    const match = part.exec(input);
+    if (!match || units[match[2]] >= previousUnit || (match[1].includes('.') && part.lastIndex !== input.length)) throw invalid();
+    previousUnit = units[match[2]];
+    // Keep millisecond boundaries exact. In binary floating point, 1.001s
+    // multiplies to 1000.9999999999999ms and would otherwise be rejected.
+    const [whole, fraction = ''] = match[1].split('.');
+    const scale = 10n ** BigInt(fraction.length);
+    const scaled = BigInt(whole + fraction) * BigInt(previousUnit);
+    if (scaled % scale) throw invalid();
+    duration += Number(scaled / scale);
+    if (!Number.isSafeInteger(duration) || duration > maximum) throw invalid();
   }
+  if (duration < 1000) throw invalid();
   return duration;
 }
 
@@ -38,23 +54,23 @@ function assertTarget(guild, actor, bot, target) {
   if (target.id === bot.id) throw new ModerationError('You cannot moderate this bot.');
   if (target.id === guild.ownerId) throw new ModerationError('You cannot moderate the server owner.');
   if (actor.id !== guild.ownerId && actor.roles.highest.comparePositionTo(target.roles.highest) <= 0) {
-    throw new ModerationError('Your highest role must be above the member’s highest role.');
+    throw new ModerationError('Your highest role must be above the member’s highest role. Ask a higher-ranked moderator or the server owner to act.');
   }
   if (bot.roles.highest.comparePositionTo(target.roles.highest) <= 0) {
-    throw new ModerationError('The bot’s highest role must be above the member’s highest role.');
+    throw new ModerationError('The bot’s highest role must be above the member’s highest role. Move the bot role up in Server Settings → Roles.');
   }
 }
 
 function assertRole(guild, actor, bot, role) {
   if (!role || role.guild?.id !== guild.id || role.id === guild.id || role.managed) {
-    throw new ModerationError('Configure a muted role in this server that the bot can assign.');
+    throw new ModerationError('Configure a muted role in role.muted. Use a regular role in this server, separate from @everyone and integration roles.');
   }
   requirePermission(bot, P.ManageRoles, 'The bot needs Manage Roles to change the muted role.');
   if (bot.roles.highest.comparePositionTo(role) <= 0) {
-    throw new ModerationError('The bot’s highest role must be above the muted role.');
+    throw new ModerationError('The bot’s highest role must be above the muted role. Move the bot role up in Server Settings → Roles.');
   }
   if (actor.id !== guild.ownerId && actor.roles.highest.comparePositionTo(role) <= 0) {
-    throw new ModerationError('Your highest role must be above the muted role.');
+    throw new ModerationError('Your highest role must be above the muted role. Ask a higher-ranked moderator to make this change.');
   }
 }
 
@@ -91,15 +107,17 @@ async function assertSafeMuteRole(guild, role) {
     P.BanMembers, P.KickMembers, P.ModerateMembers, P.ManageWebhooks, P.ManageMessages,
     P.ManageThreads, P.ManageEvents, P.ManageGuildExpressions, P.ViewAuditLog,
     P.ManageNicknames, P.MoveMembers, P.MuteMembers, P.DeafenMembers];
-  const unsafe = permissions => privileged.some(permission => permissions.has(permission));
-  if (unsafe(role.permissions)) {
-    throw new ModerationError('The muted role must not grant moderation or administrative permissions.');
+  const unsafe = permissions => privileged.find(permission => permissions.has(permission));
+  const granted = unsafe(role.permissions);
+  if (granted) {
+    throw new ModerationError(`The muted role must not grant moderation or administrative permissions. Remove ${permissionName(granted)} or set role.muted to a dedicated role.`);
   }
   const channels = await guild.channels.fetch();
   for (const channel of channels.values()) {
     const overwrite = channel?.permissionOverwrites?.cache.get(role.id);
-    if (overwrite && unsafe(overwrite.allow)) {
-      throw new ModerationError('The muted role must not have channel overrides that grant moderation permissions.');
+    const allowed = overwrite && unsafe(overwrite.allow);
+    if (allowed) {
+      throw new ModerationError(`The muted role must not have channel overrides that grant moderation permissions. Remove the ${permissionName(allowed)} override from its channel or category permissions.`);
     }
   }
 }
@@ -109,17 +127,12 @@ function display(user) {
 }
 
 function auditReason(actor, reason) {
-  return `${display(actor)} (${actor.id}): ${reason}`.slice(0, 512);
+  return clip(`${display(actor)} (${actor.id}): ${reason}`, 512);
 }
 
 function configuredGuild(config, id) {
   return !config.server?.id || config.server.id === id;
 }
 
-function truncate(value, limit) {
-  const text = String(value ?? '');
-  return text.length <= limit ? text : `${text.slice(0, limit - 1)}…`;
-}
-
 module.exports = { ModerationError, MAX_TIMEOUT, MAX_ROLE_MUTE, parseDuration, has,
-  requirePermission, assertTarget, assertRole, assertMuteRoleConfig, assertMuteRoleRemoval, assertSafeMuteRole, display, auditReason, configuredGuild, truncate };
+  requirePermission, assertTarget, assertRole, assertMuteRoleConfig, assertMuteRoleRemoval, assertSafeMuteRole, display, auditReason, configuredGuild, truncate: clip };

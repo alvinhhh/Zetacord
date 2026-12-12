@@ -4,6 +4,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { Collection, PermissionsBitField, PermissionFlagsBits: P, ChannelType, MessageFlags } = require('discord.js');
 const administration = require('../src/administration');
+const reports = require('../src/reports');
+const { body, clip, label } = require('../src/administration/display');
 const { selfRole } = require('../src/administration/common');
 
 const ids = { guild: '100000000000000001', actor: '100000000000000002', user: '100000000000000003', bot: '100000000000000004',
@@ -32,7 +34,7 @@ function fixture() {
   const bot = makeMember(ids.bot, 100, all);
   const members = new Collection([[actor.id, actor], [target.id, target], [bot.id, bot]]);
   guild.roles = { fetch: async id => roles.get(id) };
-  guild.members = { me: bot, fetch: async id => members.get(id) };
+  guild.members = { me: bot, fetch: async request => members.get(request.user || request) };
   const posted = { react: async emoji => events.push(['reaction', emoji]) };
   const makeChannel = id => ({ id, guildId: guild.id, guild, type: ChannelType.GuildText,
     permissionOverwrites: { cache: new Collection() },
@@ -123,6 +125,27 @@ test('configured role logs can be read-only for role operators', async () => {
   f.log.permissionsFor = who => who.id === f.bot.id ? new PermissionsBitField(P.Administrator) : new PermissionsBitField(P.ViewChannel);
   await run('grant', f);
   assert.ok(f.target.roles.cache.has(f.selected.id));
+});
+
+test('role changes recheck the required staff permission and do not name inaccessible log channels', async () => {
+  for (const action of ['grant', 'movement']) {
+    const f = fixture();
+    f.actor.permissions = new PermissionsBitField(P.Administrator);
+    Object.assign(f.options, { user: f.target.user, role: f.selected, action: 'promote' });
+    const fetch = f.guild.members.fetch;
+    f.guild.members.fetch = async request => {
+      assert.equal(request.force, true);
+      const current = await fetch(request);
+      return current === f.actor ? { ...current, permissions: new PermissionsBitField(action === 'grant' ? 0n : P.ManageRoles) } : current;
+    };
+    await assert.rejects(run(action, f), action === 'grant' ? /Manage Roles/ : /Administrator/);
+    assert.equal(f.events.some(([event]) => event === 'add'), false);
+  }
+  const f = fixture(); Object.assign(f.options, { user: f.target.user, role: f.selected });
+  f.log.permissionsFor = subject => new PermissionsBitField(subject.id === ids.bot ? P.Administrator : 0n);
+  await run('grant', f);
+  assert.match(f.events.at(-1)[1].content, /staff log/);
+  assert.ok(!f.events.at(-1)[1].content.includes(ids.log));
 });
 
 test('demotion replaces the chosen staff role while preserving other roles', async () => {
@@ -220,4 +243,182 @@ test('legacy notification reactions work only on bot panels and remove the react
   assert.deepEqual(f.events.slice(0, 2), [['reaction-remove', f.actor.id], ['add', f.selected.id]]);
   reaction.message.author = f.target.user;
   assert.equal(await administration.reaction(reaction, f.actor.user, f.context), false);
+});
+
+test('display limits keep emoji and Markdown escapes intact, including full-length literal blocks', () => {
+  assert.equal(label('\u2066\u200b\u200f', 20, 'Unknown'), 'Unknown');
+  assert.equal(clip('abc👩‍💻next', 6), 'abc…');
+  assert.equal(label('ab***', 4), 'ab…');
+  const escaped = body('1. numbered\n-# small\n# heading\n> quote\n@everyone <@123> \u202e', 200);
+  assert.doesNotMatch(escaped, /^1\. |\n-# |\n# |\n> |@everyone|<@123>|\u202e/);
+  const block = body('`'.repeat(997) + 'end', 1024);
+  assert.ok(block.length <= 1024);
+  assert.equal(block.match(/```/g).length, 2);
+  assert.ok(block.endsWith('end\n```'));
+});
+
+test('announcements reject empty content and link staff to the actual post without pinging', async () => {
+  for (const name of ['message', 'description', 'image', 'embed', 'changelog', 'directmessage', 'admin']) {
+    const f = fixture(); f.context.config.client.owner = ids.actor;
+    Object.assign(f.options, { title: 'Title', text: ' \n\t ', user: f.target.user, url: 'https://example.com/image', type: 'fix' });
+    await assert.rejects(run(name, f), /Enter a message/);
+    assert.equal(f.events.some(([event]) => ['send', 'dm'].includes(event)), false);
+  }
+  const f = fixture(); f.context.config.client.owner = ids.actor;
+  const url = `https://discord.com/channels/${ids.guild}/${ids.channel}/${ids.log}`;
+  f.current.send = async payload => { f.events.push(['send', payload]); return { url }; };
+  Object.assign(f.options, { version: '**3.0**', text: ' **Changes** @everyone ' });
+  await run('update', f);
+  const payload = f.events.find(([event]) => event === 'send')[1];
+  assert.deepEqual(payload.allowedMentions, { parse: [] });
+  assert.doesNotMatch(payload.embeds[0].toJSON().title, /\*\*3/);
+  assert.equal(payload.embeds[0].toJSON().description, '**Changes** @everyone');
+  assert.ok(f.events.at(-1)[1].content.includes(url));
+  assert.deepEqual(f.events.at(-1)[1].allowedMentions, { parse: [] });
+});
+
+test('DMs identify the server and sender, and blocked DMs give an actionable private error', async () => {
+  const f = fixture(); f.actor.permissions = new PermissionsBitField(P.Administrator);
+  Object.assign(f.options, { user: f.target.user, text: 'Test @everyone' }); await run('directmessage', f);
+  const dm = f.events.find(([event]) => event === 'dm')[1];
+  assert.deepEqual(dm.allowedMentions, { parse: [] });
+  assert.match(dm.embeds[0].toJSON().footer.text, /Test server · User/);
+  assert.ok(f.events.at(-1)[1].content.includes(f.target.id));
+  f.target.send = async () => { throw Object.assign(new Error('private'), { code: 50007 }); };
+  await assert.rejects(run('directmessage', f), /allow direct messages/);
+});
+
+test('role receipts distinguish no change, incomplete demotions and unconfirmed logs', async () => {
+  const f = fixture(); f.actor.permissions = new PermissionsBitField(P.Administrator);
+  Object.assign(f.options, { user: f.target.user, role: f.selected, previous: f.previous, action: 'demote' });
+  await run('revoke', f);
+  assert.match(f.events.at(-1)[1].content, /No roles changed/);
+  assert.equal(f.events.some(([event]) => event === 'remove'), false);
+  f.target.roles.remove = async () => { throw new Error('private API error'); };
+  await run('movement', f);
+  const receipt = f.events.at(-1)[1];
+  for (const id of [ids.role, ids.old, ids.user, ids.log]) assert.ok(receipt.content.includes(id));
+  assert.match(receipt.content, /Removal .*unconfirmed/);
+  assert.doesNotMatch(receipt.content, /private API error|Demoted/);
+  const post = f.events.find(([event]) => event === 'send')[1];
+  assert.deepEqual(post.allowedMentions, { parse: [] });
+  assert.match(post.embeds[0].toJSON().title, /incomplete/);
+  f.log.send = async () => { throw new Error('private log error'); };
+  f.target.roles.cache.delete(f.selected.id);
+  await run('grant', f);
+  assert.match(f.events.at(-1)[1].content, /Granted .*\nCould not confirm the log post/);
+  assert.equal(f.target.roles.cache.has(f.selected.id), true);
+});
+
+test('poll options stay readable and missing reactions never suggest reposting the poll', async () => {
+  const f = fixture();
+  Object.assign(f.options, { question: 'Question', option1: ' ', option2: 'A' });
+  await assert.rejects(run('polls', f), /first and second/);
+  f.options.option1 = 'a';
+  await assert.rejects(run('polls', f), /different answer/);
+  Object.assign(f.options, { option1: '**a**', option2: '@everyone', option3: ' ', option4: 'C' });
+  const send = f.current.send;
+  f.current.send = async payload => {
+    const post = await send(payload);
+    post.react = async emoji => { if (emoji === '2️⃣') throw new Error('private'); };
+    return post;
+  };
+  await run('polls', f);
+  const card = f.events.find(([event]) => event === 'send')[1].embeds[0].toJSON();
+  assert.match(card.description, /1️⃣[\s\S]*2️⃣[\s\S]*3️⃣  C/);
+  assert.doesNotMatch(card.description, /@everyone|\*\*a\*\*|4️⃣/);
+  assert.match(card.footer.text, /visible/);
+  assert.match(f.events.at(-1)[1].content, /3 choices.*\nCould not add 2️⃣/);
+  assert.equal(f.events.filter(([event]) => event === 'send').length, 1);
+});
+
+test('role panels give meaningful labels and confirm verification or replaced regions accurately', async () => {
+  const f = fixture(); f.actor.permissions = new PermissionsBitField(P.Administrator);
+  const fourth = f.role('100000000000000011', 4); f.roles.set(fourth.id, fourth);
+  Object.assign(f.context.config.role, { notify2: ids.old, notify3: f.unrelated.id, notify4: fourth.id });
+  f.selected.name = 'Announcements'; f.previous.name = '🌎'.repeat(50);
+  for (const name of ['notificationembed', 'regionembed', 'verificationembed']) await run(name, f);
+  const [notifications, regions, verification] = f.events.filter(([event]) => event === 'send').map(([, post]) => post);
+  assert.equal(notifications.components[0].toJSON().components[0].label, '1 · Announcements');
+  assert.ok(notifications.components[0].toJSON().components[1].label.length <= 80);
+  assert.match(regions.embeds[0].toJSON().description, /North America/);
+  assert.ok(verification.embeds[0].toJSON().description.includes(f.context.config.role.member));
+  button(f, 'region', 'eu'); f.actor.roles.cache.set(ids.old, f.previous);
+  await administration.component(f.interaction, f.context);
+  assert.match(f.events.at(-1)[1].content, /Changed region from .* to /);
+  button(f, 'verification', 'member');
+  await administration.component(f.interaction, f.context);
+  await administration.component(f.interaction, f.context);
+  assert.match(f.events.at(-1)[1].content, /Already verified/);
+  assert.equal(f.events.filter(([event, id]) => event === 'add' && id === f.context.config.role.member).length, 1);
+  f.context.config.role.support = [ids.role];
+  await assert.rejects(selfRole(f.guild, f.context, 'notify1'), /separate role/);
+});
+
+test('bug and suggestion receipts respect channel visibility, literal text and reviewer identity', async () => {
+  for (const kind of ['bug', 'suggest']) {
+    const f = fixture(), bug = kind === 'bug';
+    f.actor.user.tag = '**name** @everyone';
+    f.options.text = 'Issue\n> quote\n[link](https://example.com) <@123>';
+    Object.assign(f.context.config.channel, { bugs: ids.log, pending_suggestions: ids.log, accepted_suggestions: ids.channel });
+    f.guild.channels.cache = f.channels;
+    f.log.isSendable = f.current.isSendable = () => true;
+    f.log.permissionsFor = () => new PermissionsBitField(bug ? 0n : P.ViewChannel);
+    const url = `https://discord.com/channels/${ids.guild}/${ids.log}/${ids.role}`;
+    const post = { guild: f.guild, channel: f.log, channelId: ids.log, author: f.bot.user, client: f.context.client, id: ids.role, url,
+      async react() { throw new Error('private'); }, async fetch(force) { assert.equal(force, true); return this; },
+      async edit(payload) { f.events.push(['edit', payload]); this.embeds = payload.embeds.map(card => card.toJSON()); },
+      async delete() { f.events.push(['delete']); } };
+    f.log.send = async payload => {
+      f.events.push(['report', payload]); post.embeds = payload.embeds.map(card => card.toJSON()); return post;
+    };
+    f.current.send = async payload => {
+      f.events.push(['result', payload]); return { id: ids.old, url: `https://discord.com/channels/${ids.guild}/${ids.channel}/${ids.old}` };
+    };
+    await reports.commands.find(command => command.data.name === kind).execute(f.interaction, f.context);
+    const ack = f.events.at(-1)[1];
+    assert.equal(ack.content.includes(url), !bug);
+    assert.deepEqual(ack.allowedMentions, { parse: [] });
+    if (bug) assert.match(ack.content, /Reference/);
+    else assert.match(ack.content, /voting reactions/);
+    const original = post.embeds[0];
+    assert.doesNotMatch(original.title + original.description, /\*\*name|@everyone|\n> |\[link\]\(|<@123>/);
+    assert.match(original.fields[1].value, /<t:\d+:f> \(<t:\d+:R>\)/);
+    f.actor.permissions = new PermissionsBitField(P.Administrator);
+    f.interaction.message = post; f.interaction.customId = bug ? 'report:bug:review' : 'report:suggest:accept';
+    await reports.component(f.interaction, f.context);
+    const result = post.embeds[0];
+    assert.equal(result.description, original.description);
+    assert.equal(result.fields[0].value, bug ? 'Reviewed' : 'Accepted');
+    assert.deepEqual(result.fields[1], original.fields[1]);
+    assert.ok(result.fields[2].value.includes(ids.actor));
+    for (const [event, payload] of f.events) {
+      if (['report', 'edit', 'result', 'reply'].includes(event)) assert.deepEqual(payload.allowedMentions, { parse: [] });
+    }
+    if (!bug) {
+      const sent = f.events.find(([event]) => event === 'result')[1];
+      assert.equal(sent.nonce, post.id);
+      assert.equal(sent.enforceNonce, true);
+      assert.equal(f.events.filter(([event]) => event === 'delete').length, 1);
+    }
+  }
+});
+
+test('empty and oversized escaped report bodies do not produce invalid cards', async () => {
+  const f = fixture();
+  const command = reports.commands.find(cmd => cmd.data.name === 'bug');
+  f.guild.channels.cache = f.channels;
+  await command.execute(f.interaction, f.context);
+  assert.match(f.events.at(-1)[1].content, /channel\.bugs/);
+  f.context.config.channel.bugs = ids.log;
+  f.log.isSendable = () => true;
+  f.options.text = '   ';
+  await command.execute(f.interaction, f.context);
+  assert.match(f.events.at(-1)[1].content, /reproduce/);
+  f.options.text = '*'.repeat(3497) + 'end';
+  await command.execute(f.interaction, f.context);
+  const posts = f.events.filter(([event]) => event === 'send');
+  assert.equal(posts.length, 1);
+  const card = posts[0][1].embeds[0].toJSON();
+  assert.ok(card.description.length <= 4096 && card.description.includes('end'));
 });

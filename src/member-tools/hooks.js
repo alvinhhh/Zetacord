@@ -2,6 +2,7 @@ const { metric, counterName } = require('./counters');
 const { PermissionFlagsBits: P, ChannelType, EmbedBuilder } = require('discord.js');
 const { init, runtime, locked, cooldown, home, quiet } = require('./store');
 const { freshChannel, freshMember, has, publicText, canRead, staffDestination } = require('./access');
+const { clean, clip, relative, when } = require('../engagement/display');
 
 const messageUrl = (guildId, channelId, id) => `https://discord.com/channels/${guildId}/${channelId}/${id}`;
 
@@ -17,7 +18,8 @@ async function message(m, context) {
     if (id === m.author.id) continue;
     const away = db.prepare('SELECT reason,since_ms FROM mt_afk WHERE guild_id=? AND user_id=?').get(m.guildId, id);
     if (away && cooldown(db, `afk:${m.guildId}:${m.channelId}:${id}`, now, 60000)) {
-      notes.push(`<@${id}> is away: ${away.reason} (since <t:${Math.floor(away.since_ms / 1000)}:R>).`);
+      const reason = away.reason === 'Away' ? '' : ` · ${clean(away.reason, 300)}`;
+      notes.push(`<@${id}> · **Away** since ${relative(away.since_ms)}${reason}`);
     }
   }
   if (notes.length) {
@@ -37,7 +39,7 @@ async function message(m, context) {
     const active = db.prepare('SELECT keyword FROM mt_highlights WHERE guild_id=? AND user_id=?').all(m.guildId, id);
     if (!active.some(r => content.includes(r.keyword))) continue;
     try {
-      await member.user.send({ content: `Keyword alert: <${messageUrl(m.guildId, m.channelId, m.id)}>`, allowedMentions: quiet });
+      await member.user.send({ content: `**Keyword alert** · <${messageUrl(m.guildId, m.channelId, m.id)}>`, allowedMentions: quiet });
     } catch { /* Closed DMs are not retried. */ }
   }
 }
@@ -90,7 +92,7 @@ async function updateStar(r, user, context) {
     let stars;
     try { stars = await humanStars(sourceMessage); } catch { return; }
     if (stars < config.threshold) { if (existing) await removeStar(existing, guild, db); return; }
-    const payload = { content: `⭐ **${stars}${stars === 100 ? '+' : ''}** · <${messageUrl(guild.id, source.id, sourceMessage.id)}>`, allowedMentions: quiet };
+    const payload = { content: `⭐ **${stars}${stars === 100 ? '+' : ''}** stars · <${messageUrl(guild.id, source.id, sourceMessage.id)}>`, allowedMentions: quiet };
     if (existing) {
       try { await board.messages.edit(existing.board_message_id, payload); }
       catch (error) {
@@ -164,7 +166,7 @@ async function voiceStateUpdate(oldState, newState, context) {
         if (db.prepare('SELECT count(*) AS n FROM mt_voice_rooms WHERE guild_id=?').get(guild.id).n >= 25) return;
         if (!cooldown(db, `voice-create:${guild.id}:${member.id}`, Date.now(), 60000)) return;
         room = await guild.channels.create({
-          name: `${member.displayName.replace(/[\r\n]/g, ' ').slice(0, 70)} room`, type: ChannelType.GuildVoice,
+          name: `${clip(member.displayName.replace(/[\r\n]/g, ' '), 70)} room`, type: ChannelType.GuildVoice,
           parent: lobby.parentId, userLimit: config.user_limit,
           permissionOverwrites: [...lobby.permissionOverwrites.cache.values()].map(o => ({ id: o.id, type: o.type, allow: o.allow.bitfield, deny: o.deny.bitfield })),
           reason: 'Temporary voice room',
@@ -195,7 +197,11 @@ async function deliverReminders(client, context, now) {
     if (!db.prepare("UPDATE mt_reminders SET state='sending',lease_ms=?,attempts=attempts+1 WHERE id=? AND state='pending'").run(now, row.id).changes) continue;
     try {
       const user = await client.users.fetch(row.user_id);
-      await user.send({ content: `Reminder #${row.id}: ${row.body}`, allowedMentions: quiet });
+      const headline = `**Reminder #${row.id}** · ${when(row.due_ms)}`;
+      const body = clean(row.body, Infinity, true) || '…';
+      const content = `${headline}\n${body}`;
+      await user.send({ ...(content.length <= 2000 ? { content } :
+        { content: headline, embeds: [{ description: body }] }), allowedMentions: quiet });
       db.prepare("UPDATE mt_reminders SET state='sent',body='' WHERE id=?").run(row.id);
     } catch (error) {
       const permanent = [50007, 10013].includes(error.code) || row.attempts >= 4;
@@ -228,8 +234,9 @@ async function deliverForms(client, guild, context, now) {
         db.prepare("UPDATE mt_submissions SET state='canceled',body='' WHERE id=?").run(row.id);
         continue;
       }
-      await channel.send({ embeds: [new EmbedBuilder().setTitle(`Form: ${row.form_name}`).setDescription(row.body)
-        .addFields({ name: 'Member ID', value: row.user_id }, { name: 'Submission', value: String(row.id) })
+      await channel.send({ embeds: [new EmbedBuilder().setTitle(`Staff form · ${row.form_name}`).setColor(0x5865f2)
+        .setDescription(clean(row.body, 4096, true) || '…')
+        .addFields({ name: 'Member ID', value: row.user_id, inline: true }, { name: 'Submission', value: String(row.id), inline: true })
         .setTimestamp(new Date(row.created_ms))], allowedMentions: quiet });
       db.prepare("UPDATE mt_submissions SET state='sent',body='' WHERE id=?").run(row.id);
     } catch {

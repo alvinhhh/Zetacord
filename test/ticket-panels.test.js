@@ -321,3 +321,96 @@ test('removed or reconfigured routing is rechecked before submission and invalid
   await assert.rejects(panels.component(f.submitted(modal), f.c), /support role/);
   assert.equal(f.events.filter(event => event[0] === 'create').length, 0);
 });
+
+function embedSize(card) {
+  return (card.title?.length || 0) + (card.description?.length || 0) + (card.footer?.text.length || 0) +
+    (card.fields || []).reduce((total, field) => total + field.name.length + field.value.length, 0);
+}
+
+test('panel management keeps the discord.js guild getter through fresh authorization', async t => {
+  const f = fixture(t);
+  for (const action of ['setup', 'publish']) {
+    f.values.subcommand = action;
+    const i = f.interaction();
+    delete i.guild;
+    Object.setPrototypeOf(i, { get guild() { return f.guild; } });
+    await panels.commands[0].execute(i, f.c);
+    assert.deepEqual(f.events.at(-1)[1].allowedMentions, { parse: [] });
+  }
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM ticket_panel_posts').get().n, 1);
+});
+
+test('setup, revision changes and removal give actionable publication status', async t => {
+  const f = fixture(t);
+  await f.command('list');
+  assert.match(f.events.at(-1)[1].content, /ticketpanel setup.*ticketpanel publish/);
+  await f.setup(['Account']);
+  const setup = f.events.at(-1)[1].content;
+  assert.match(setup, /1 question.*Limit 1[\s\S]*ticketpanel publish id:support/);
+  for (const id of [ids.category, ids.support]) assert.ok(setup.includes(id));
+  await f.publish();
+  const post = f.events.find(([event, id]) => event === 'send' && id === ids.source)[2];
+  assert.deepEqual(post.allowedMentions, { parse: [] });
+  assert.match(post.embeds[0].toJSON().description, /1 question within 5 minutes.*private ticket/);
+  assert.match(post.embeds[0].toJSON().footer.text, /1 open ticket per member/);
+  assert.equal(post.components[0].toJSON().components[0].label, 'Open ticket');
+  await f.command('list');
+  assert.match(f.events.at(-1)[1].embeds[0].toJSON().fields[0].value, /1 post/);
+  f.values.title = 'New private panel name';
+  await f.command('setup');
+  assert.match(f.events.at(-1)[1].content, /Earlier buttons and open forms/);
+  await f.command('list');
+  assert.match(f.events.at(-1)[1].embeds[0].toJSON().fields[0].value, /Unpublished/);
+  await f.command('remove');
+  const disabled = f.events.find(([event]) => event === 'post-edit')[2];
+  assert.deepEqual(disabled.components, []);
+  assert.deepEqual(disabled.allowedMentions, { parse: [] });
+  assert.match(disabled.embeds[0].toJSON().description, /panel is closed/);
+  assert.doesNotMatch(JSON.stringify(disabled), /New private panel name/);
+});
+
+test('maximum panel lists and punctuation-heavy answers fit Discord without dropping the end of an answer', async t => {
+  const f = fixture(t);
+  f.values.title = '*'.repeat(80);
+  f.values.description = '## Heading\n@everyone [mask](https://example.com)';
+  for (let n = 1; n <= 25; n++) {
+    f.values.id = `x${n}`.padEnd(24, '_');
+    await f.setup(Array.from({ length: 5 }, (_, index) => `${index}${'*'.repeat(44)}`));
+  }
+  await f.command('list');
+  const listing = f.events.at(-1)[1].embeds[0].toJSON();
+  assert.equal(listing.fields.length, 25);
+  assert.ok(embedSize(listing) <= 6000);
+  const button = await f.publish();
+  const publicPanel = f.events.find(([event, id]) => event === 'send' && id === ids.source)[2].embeds[0].toJSON();
+  assert.doesNotMatch(publicPanel.description, /^## |@everyone|\[mask\]\(/);
+  await panels.component(button, f.c);
+  const modal = f.events.at(-1)[1];
+  assert.ok(modal.title.length <= 45);
+  assert.match(modal.components[0].components[0].placeholder, /1 of 5.*passwords/);
+  assert.match(modal.components[4].components[0].placeholder, /5 of 5.*attach files/);
+  const answer = '`'.repeat(990) + 'answer-end';
+  await panels.component(f.submitted(modal, answer), f.c);
+  const ticket = f.db.prepare('SELECT channel_id FROM ticket_panel_channels').get().channel_id;
+  const intro = f.events.find(([event, id]) => event === 'send' && id === ticket)[2];
+  const card = intro.embeds[0].toJSON();
+  assert.ok(embedSize(card) <= 6000);
+  assert.equal(card.fields.length, 5);
+  assert.ok(card.fields.every(field => field.value.length <= 1024 && field.value.includes('answer-end') && field.value.match(/```/g).length === 2));
+  assert.match(card.description, /Reply here.*\n\n.*Staff.*Close ticket/);
+  assert.deepEqual(intro.allowedMentions, { parse: [], users: [ids.actor], roles: [ids.support] });
+  assert.doesNotMatch(JSON.stringify(f.events.filter(([event, id]) => event === 'reply' || id === ids.source)), /answer-end/);
+  await assert.rejects(panels.component(button, f.c).then(() => panels.component(f.submitted(f.events.at(-1)[1]), f.c)),
+    error => error.expose && error.message.includes(ticket) && /ask staff to close/.test(error.message));
+});
+
+test('question-free panels explain direct opening, and the intro gives both parties a next step', async t => {
+  const f = fixture(t); await f.setup(); const button = await f.publish();
+  const post = f.events.find(([event, id]) => event === 'send' && id === ids.source)[2];
+  assert.match(post.embeds[0].toJSON().description, /private ticket.*new channel/);
+  await panels.component(button, f.c);
+  const ticket = f.db.prepare('SELECT channel_id FROM ticket_panel_channels').get().channel_id;
+  const card = f.events.find(([event, id]) => event === 'send' && id === ticket)[2].embeds[0].toJSON();
+  assert.match(card.description, /Describe the issue.*\n\n.*ticket add.*transcript/);
+  assert.ok(f.events.at(-1)[1].content.includes(ticket));
+});

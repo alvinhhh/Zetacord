@@ -2,6 +2,12 @@
 
 const C = require('./common');
 const metrics = ['messages', 'joins', 'leaves', 'voice_minutes'];
+const labels = { messages: 'Messages', joins: 'Joins', leaves: 'Leaves', voice_minutes: 'Voice minutes' };
+const amount = value => value.toLocaleString('en-US', { maximumFractionDigits: 2 });
+function milestone(metric, threshold) {
+  const unit = labels[metric].toLowerCase();
+  return `${amount(threshold)} ${threshold === 1 ? unit.slice(0, -1) : unit}`;
+}
 const initialized = new WeakMap();
 const epochs = new WeakMap();
 function epoch(ctx) { return epochs.get(ctx.db) || 0; }
@@ -89,15 +95,18 @@ async function configure(interaction, ctx) {
   const threshold = interaction.options.getInteger('threshold', true);
   if (!metrics.includes(metric) || !Number.isSafeInteger(threshold) || threshold < 1) C.fail('Select a metric and a positive whole-number threshold.');
   if (interaction.options.getSubcommand() === 'remove') {
-    ctx.db.prepare('DELETE FROM sm_milestones WHERE guild=? AND metric=? AND threshold=?').run(guild.id, metric, threshold);
-    return 'Milestone removed.';
+    const removed = ctx.db.prepare('DELETE FROM sm_milestones WHERE guild=? AND metric=? AND threshold=?').run(guild.id, metric, threshold);
+    return removed.changes ? `Removed the milestone for **${milestone(metric, threshold)}**.` : `No milestone is set for **${milestone(metric, threshold)}**.`;
   }
   const channel = interaction.options.getChannel('channel', true);
   await C.targetChannel(guild, channel.id, { actor, publicOnly: true });
   if (ctx.db.prepare('SELECT count(*) AS n FROM sm_milestones WHERE guild=?').get(guild.id).n >= 20 && !ctx.db.prepare('SELECT 1 FROM sm_milestones WHERE guild=? AND metric=? AND threshold=?').get(guild.id, metric, threshold)) C.fail('At most 20 milestones can be configured.');
   ctx.db.prepare(`INSERT INTO sm_milestones(guild,metric,threshold,channel) VALUES(?,?,?,?)
     ON CONFLICT(guild,metric,threshold) DO UPDATE SET channel=excluded.channel`).run(guild.id, metric, threshold, channel.id);
-  return 'Milestone saved. It will post once when the recorded total reaches the threshold.';
+  const saved = ctx.db.prepare('SELECT announced FROM sm_milestones WHERE guild=? AND metric=? AND threshold=?').get(guild.id, metric, threshold);
+  return `**${milestone(metric, threshold)}** · <#${channel.id}>\n` + (saved.announced
+    ? 'Already announced. Choose a higher threshold for a new announcement.'
+    : 'Zetacord will post once when the recorded total reaches this milestone.');
 }
 function series(ctx, guild, metric, days, now = Date.now()) {
   const since = new Date(now - (days - 1) * 86400000).toISOString().slice(0, 10);
@@ -110,28 +119,52 @@ async function report(interaction, ctx, now = Date.now()) {
   const days = interaction.options.getInteger('days') || 7;
   const rows = series(ctx, interaction.guild.id, metric, days, now);
   const total = ctx.db.prepare('SELECT value FROM sm_totals WHERE guild=? AND metric=?').get(interaction.guild.id, metric)?.value || 0;
-  if (interaction.options.getString('format')==='chart') {
-    const {createCanvas}=require('@napi-rs/canvas');
-    const canvas=createCanvas(800,330), drawing=canvas.getContext('2d');
-    const dayMs=86400000, first=Math.floor(now/dayMs)*dayMs-(days-1)*dayMs;
-    const values=new Map(rows.map(r=>[r.day,r.value]));
-    const max=Math.max(1,...values.values());
-    drawing.fillStyle='#182337';drawing.fillRect(0,0,800,330);
-    drawing.fillStyle='#fff';drawing.font='26px sans-serif';
-    drawing.fillText(metric.replace('_',' ')+' · '+days+' days',32,44);
-    drawing.font='16px sans-serif';drawing.fillText('Daily peak '+Number(max===1&&!rows.length?0:max.toFixed(2)),32,75);
-    const width=736/days;
-    for(let index=0;index<days;index++) {
-      const date=new Date(first+index*dayMs).toISOString().slice(0,10);
-      const height=(values.get(date)||0)/max*160;
-      drawing.fillStyle='#94d5cc';drawing.fillRect(32+index*width,260-height,Math.max(1,width-3),height);
+  const period = `${days} UTC day${days === 1 ? '' : 's'}`;
+  const periodTotal = rows.reduce((sum, row) => sum + row.value, 0);
+  const heading = `${labels[metric]} · ${period}`;
+  const hint = metric === 'messages' ? 'Only eligible public messages count.' :
+    metric === 'voice_minutes' ? 'Only eligible public voice sessions count.' : 'Bot accounts are excluded.';
+  const summary = `**${heading}**\n${amount(periodTotal)} in this period · ${amount(total)} recorded overall` +
+    (!rows.length ? `\nNo recorded activity in this period. ${hint}` : '');
+  if (interaction.options.getString('format') === 'chart') {
+    const { createCanvas } = require('@napi-rs/canvas');
+    const canvas = createCanvas(800, 330), drawing = canvas.getContext('2d');
+    const dayMs = 86400000, first = Math.floor(now / dayMs) * dayMs - (days - 1) * dayMs;
+    const values = new Map(rows.map(r => [r.day, r.value]));
+    const peak = Math.max(0, ...values.values());
+    drawing.fillStyle = '#182337';
+    drawing.fillRect(0, 0, 800, 330);
+    drawing.fillStyle = '#fff';
+    drawing.font = '26px sans-serif';
+    drawing.fillText(heading, 32, 44);
+    drawing.font = '16px sans-serif';
+    drawing.fillText(`Period total ${amount(periodTotal)} · Daily peak ${amount(peak)}`, 32, 75);
+    const width = 736 / days;
+    const day = index => new Date(first + index * dayMs).toISOString().slice(0, 10);
+    for (let index = 0; index < days; index++) {
+      const value = values.get(day(index)) || 0;
+      const height = value / (peak || 1) * 160;
+      const barWidth = Math.min(100, width * 0.82);
+      const center = 32 + (index + 0.5) * width;
+      drawing.fillStyle = '#94d5cc';
+      drawing.fillRect(center - barWidth / 2, 260 - height, barWidth, height);
+      if (days <= 7 && value) {
+        drawing.textAlign = 'center';
+        drawing.fillStyle = '#fff';
+        drawing.fillText(amount(value), center, 254 - height, width - 5);
+      }
     }
-    drawing.fillStyle='#fff';drawing.fillRect(32,260,736,1);
-    const start=new Date(first).toISOString().slice(0,10),end=new Date(now).toISOString().slice(0,10);
-    drawing.fillText(start,32,295);drawing.textAlign='right';drawing.fillText(end+' UTC',768,295);
-    return {files:[{name:'activity.png',attachment:canvas.toBuffer('image/png'),description:metric+' daily totals from '+start+' to '+end+'; recorded total '+Number(total.toFixed(2))}]};
+    drawing.fillStyle = '#fff';
+    drawing.fillRect(32, 260, 736, 1);
+    drawing.textAlign = 'left';
+    drawing.fillText(day(0), 32, 295);
+    drawing.textAlign = 'right';
+    if (days > 1) drawing.fillText(day(days - 1), 768, 295);
+    const description = `${heading} from ${day(0)} to ${day(days - 1)}. Period total ${amount(periodTotal)}. Daily peak ${amount(peak)}.`;
+    return { content: summary, files: [{ name: 'activity.png', attachment: canvas.toBuffer('image/png'), description }] };
   }
-  return `${metric}: ${Number(total.toFixed(2))} recorded total. UTC daily totals (${days} days):\n${rows.map(row => `${row.day}: ${Number(row.value.toFixed(2))}`).join('\n') || 'No recorded activity.'}`.slice(0, 1950);
+  const daily = rows.map(row => `\`${row.day}\` · ${amount(row.value)}`).join('\n');
+  return daily ? `${summary}\n${daily}` : summary;
 }
 async function tick(client, ctx, now) {
   const guildId = ctx.config.server.id;
@@ -156,7 +189,7 @@ async function tick(client, ctx, now) {
     try {
       const channel = await C.targetChannel(guild, row.channel, { publicOnly: true });
       if (!ctx.db.prepare('SELECT 1 FROM sm_milestones WHERE guild=? AND metric=? AND threshold=? AND announced=0 AND channel=?').get(guildId, row.metric, row.threshold, row.channel)) continue;
-      await channel.send({ content: `Activity milestone: ${row.threshold} ${row.metric.replace('_', ' ')} recorded.`, allowedMentions: { parse: [] } });
+      await channel.send({ content: `**Activity milestone** · ${milestone(row.metric, row.threshold)} recorded.`, allowedMentions: { parse: [] } });
       ctx.db.prepare('UPDATE sm_milestones SET announced=1 WHERE guild=? AND metric=? AND threshold=?').run(guildId, row.metric, row.threshold);
     } catch { ctx.db.prepare('UPDATE sm_milestones SET due=? WHERE guild=? AND metric=? AND threshold=?').run(now + 600000, guildId, row.metric, row.threshold); }
   }

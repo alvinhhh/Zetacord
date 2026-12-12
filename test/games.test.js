@@ -404,3 +404,121 @@ test('public success followed by a confirmation failure reports the delivered po
   });
   assert.equal(g.posts.length, 1); assert.deepEqual(g.posts[0].allowedMentions.users, [O]);
 });
+
+test('trivia explains each answer and recovers every possible streak without changing quiz controls', () => {
+  const trivia = require('../src/games/trivia');
+  const end = 2_000_000_000, seed = '012345abcdef';
+  for (let pattern = 0; pattern < 8; pattern++) {
+    let message = trivia.display(X, seed, end, 0, 0), score = 0, streak = 0;
+    const questions = new Set();
+    for (let round = 0; round < 3; round++) {
+      const buttons = message.components[0].toJSON().components;
+      assert.equal(buttons.length, 4);
+      questions.add(message.embeds[0].title);
+      const won = Boolean(pattern & (1 << round));
+      const outcomes = buttons.map((button, index) => {
+        assert.equal(button.custom_id, `quiz:${X}:${seed}:${end}:${round}:${score}:${index}`);
+        const fields = button.custom_id.split(':').slice(1);
+        return trivia.move({ user: { id: X }, message }, fields, end - 10);
+      });
+      assert.equal(outcomes.filter(result => result.content.startsWith('Correct')).length, 1);
+      message = outcomes.find(result => result.content.startsWith('Correct') === won);
+      score += Number(won); streak = won ? streak + 1 : 0;
+      assert.match(message.content, new RegExp(`Streak ${streak}`));
+      assert.deepEqual(message.allowedMentions, { parse: [] });
+      if (!won) assert.match(message.content, /You chose/);
+      if (round < 2) assert.match(message.embeds[0].footer.text, /Previous answer · .{12,}/);
+      else assert.ok(message.embeds[0].description.length >= 12);
+    }
+    assert.equal(questions.size, 3);
+    assert.match(message.content, new RegExp(`Final score: ${score}/3`));
+    assert.deepEqual(message.components, []);
+  }
+});
+
+test('every trivia question has a nonempty explanation and expiration clears the prior card', () => {
+  const trivia = require('../src/games/trivia');
+  const seen = new Set(), end = 2_000_000_000;
+  for (let n = 0; n < 500 && seen.size < 15; n++) {
+    const seed = n.toString(16).padStart(12, '0');
+    const prompt = trivia.display(X, seed, end, 0, 0);
+    const fields = prompt.components[0].toJSON().components[0].custom_id.split(':').slice(1);
+    const user = { user: { id: X } };
+    const answer = trivia.move(user, fields, end - 1);
+    seen.add(prompt.embeds[0].title);
+    assert.match(answer.embeds[0].footer.text, /Previous answer · .{12,}/);
+    assert.deepEqual(trivia.move(user, fields, end).embeds, []);
+  }
+  assert.equal(seen.size, 15);
+});
+
+test('tic-tac-toe names the current mark, records coordinates and highlights the winning line without a running clock', () => {
+  const ttt = require('../src/games/tictactoe');
+  const move = (board, cell) => ttt.move({ user: { id: X } }, [X, O, '2000000000', board, cell], 100);
+  const first = move('---------', '0');
+  assert.match(first.content, /O to move.*\nLast move · X at A1/);
+  const won = move('xo--xo---', '8');
+  assert.match(won.content, /Game over/);
+  assert.match(won.content, /wins! .*A1 → B2 → C3/);
+  assert.doesNotMatch(won.content, /Ends <t:/);
+  const buttons = won.components.flatMap(row => row.toJSON().components);
+  assert.ok(buttons.every(b => b.disabled));
+  assert.deepEqual(buttons.filter(b => b.style === 3).map(b => b.custom_id.split(':').at(-1)), ['0','4','8']);
+});
+
+test('configured game shortcuts explain arguments, normalize spot names and keep public posts quiet and retry-safe', async () => {
+  const shortcuts = require('../src/game-shortcuts'), posts = [], calls = [];
+  let perms = new PermissionsBitField();
+  const message = { id: X, author: { id: O }, guild: { members: { me: { id: bot } } }, guildId: 'g', member: { id: O },
+    channel: { permissionsFor: () => perms, send: async p => posts.push(p) } };
+  const command = { execute(i) {
+    calls.push([i.id, i.options.getSubcommand(), i.options.getString('location'), i.options.getString('pool')]);
+    return i.reply({ content: 'Catch', flags: 64, embeds: [{ title: 'Pond', fields: [{ name: 'Value', value: '6 coins' }] }] });
+  } };
+  const context = { config: { client: { prefix: 'zz!' } }, commands: new Map([['arcade', command], ['collection', command]]) };
+  const run = content => shortcuts.textCommand({ ...message, content }, context);
+  assert.equal(await run('!fish'), false);
+  await run('zz!fish <@12345>'); assert.match(posts.at(-1).content, /zz!fish pond/);
+  assert.doesNotMatch(posts.at(-1).content, /12345/);
+  await run('zz!adventure other'); assert.match(posts.at(-1).content, /zz!adventure <choice>/);
+  await run('zz!wa other'); assert.match(posts.at(-1).content, /without arguments.*\/collection roll pool:anime/);
+  assert.equal(calls.length, 0);
+  await run('zz!FISH Reed POND');
+  assert.deepEqual(calls[0], [X, 'fish', 'pond', null]);
+  assert.match(posts.at(-1).content, /Pond.*\n.*6 coins/);
+  assert.equal(posts.at(-1).embeds, undefined);
+  perms = new PermissionsBitField(P.EmbedLinks);
+  await run('zz!wg'); assert.deepEqual(calls[1], [X, 'roll', null, 'game']);
+  assert.equal(posts.at(-1).embeds[0].title, 'Pond');
+  for (const post of posts) {
+    assert.equal(post.flags, undefined); assert.deepEqual(post.allowedMentions, { parse: [] });
+    assert.equal(post.nonce, X); assert.equal(post.enforceNonce, true);
+  }
+});
+
+test('public shortcut cards omit private inventory, wallet and essence totals while slash replies keep them', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(':memory:'); t.after(() => db.close());
+  const arcade = require('../src/arcade'), creatures = require('../src/creatures'), shortcuts = require('../src/game-shortcuts');
+  arcade.init(db); creatures.init(db);
+  const context = { db, commands: new Map([['arcade', arcade.commands[0]], ['creature', creatures.commands[0]]]),
+    config: { server: { id: O }, client: { prefix: '!' } } };
+  const posts = [], message = { author: { id: X }, guildId: O, member: { id: X },
+    channel: { permissionsFor: () => new PermissionsBitField(P.SendMessages), send: p => posts.push(p) } };
+  const run = async (id, command) => {
+    await shortcuts.textCommand({ ...message, id, content: '!' + command }, context);
+    return JSON.stringify(posts.at(-1));
+  };
+  await run('100000000000040001', 'starter');
+  db.prepare('UPDATE engagement_members SET coins=123456').run();
+  const fishing = await run('100000000000040002', 'fish');
+  assert.match(fishing, /Caught 1/); assert.doesNotMatch(fishing, /123,456|server coins/);
+  require('../src/arcade/store').perform(db, { guild: O, user: X, interaction: 'adopt', action: 'adopt', args: { species: 'cat' } });
+  assert.doesNotMatch(await run('100000000000040003', 'pet'), /3 pet food/);
+  const capsule = await run('100000000000040004', 'catch');
+  assert.match(capsule, /Capsule opened/); assert.doesNotMatch(capsule, /essence|Creature dex/);
+  await creatures.commands[0].execute({ id: '100000000000040004', guildId: O, user: { id: X },
+    options: { getSubcommand: () => 'draw' }, reply: p => posts.push(p) }, context);
+  assert.match(JSON.stringify(posts.at(-1)), /Creature dex.*0 essence/);
+  assert.equal(creatures.collect(db, O, X).draws, 1);
+});

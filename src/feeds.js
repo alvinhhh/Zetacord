@@ -8,6 +8,13 @@ const {
 const { createHash } = require('node:crypto');
 const { entries, validate, kinds } = require('./feeds/providers');
 const { channel, permitted, fail } = require('./administration/common');
+const { clean, clip, number, relative, when, panel } = require('./engagement/display');
+
+const providers = {
+  rss: 'RSS', podcast: 'Podcast', youtube: 'YouTube', reddit: 'Reddit', steam: 'Steam',
+  twitch: 'Twitch', kick: 'Kick', x: 'X', instagram: 'Instagram', tiktok: 'TikTok', bluesky: 'Bluesky',
+};
+const quiet = content => ({ content, allowedMentions: { parse: [] } });
 
 function init(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS feed_subscriptions (
@@ -60,15 +67,44 @@ const data = new SlashCommandBuilder()
   );
 function usable(list) {
   return list
-    .filter(
-      (p) =>
-        p.id &&
-        p.id !== 'undefined' &&
-        p.id.length < 1000 &&
-        /^https?:\/\//i.test(p.url) &&
-        p.url.length <= 2000,
-    )
+    .filter(p => {
+      if (!p?.id || p.id === 'undefined' || p.id.length >= 1000 || typeof p.url !== 'string' ||
+          !/^https?:\/\//i.test(p.url) || p.url.length > 2000) return false;
+      const url = URL.parse(p.url);
+      return url && !url.username && !url.password;
+    })
     .slice(0, 50);
+}
+
+function feedText(value, limit) {
+  // Only show text from feed markup. A linked title always points to the
+  // validated entry URL, independently of links embedded in the summary.
+  const plain = String(value || '').slice(0, 1600).replace(/<[^<>]{1,1000}>/g, ' ')
+    .replace(/&(?:nbsp|amp|quot|apos|#39);/gi, entity => ({
+      '&nbsp;': ' ', '&amp;': '&', '&quot;': '"', '&apos;': "'", '&#39;': "'",
+    })[entity.toLowerCase()]);
+  return clean(plain, limit);
+}
+
+function postEmbed(row, post, context) {
+  const provider = providers[row.kind] || 'Feed';
+  const live = ['twitch', 'kick'].includes(row.kind);
+  const social = ['bluesky', 'x', 'instagram'].includes(row.kind);
+  const color = context.config?.client?.color;
+  const author = clip(`${provider} · ${row.account}`, 256);
+  const title = live ? 'Live now' : social ? `New ${provider} post` : row.kind === 'podcast' ? 'New episode' : 'New post';
+  const embed = new EmbedBuilder()
+    .setColor(/^#[0-9a-f]{6}$/i.test(color) ? color : 0x5865f2)
+    .setAuthor({ name: author })
+    .setTitle(social ? title : feedText(post.title, 256) || title)
+    .setURL(post.url)
+    .setFooter({ text: `${live ? 'Live · ' : ''}${new URL(post.url).hostname}` });
+  const summary = feedText(social ? post.title : post.summary, social ? 700 : 320);
+  const details = [];
+  if (summary && summary !== embed.data.title) details.push(summary);
+  if (Number.isSafeInteger(post.published) && post.published >= 0) details.push(`Published ${when(post.published)}`);
+  if (details.length) embed.setDescription(details.join('\n\n'));
+  return embed;
 }
 async function execute(i, c) {
   permitted(i, c, P.ManageGuild);
@@ -77,20 +113,25 @@ async function execute(i, c) {
   const action = i.options.getSubcommand();
   if (action === 'list') {
     const page = i.options.getInteger('page') || 1;
+    const total = c.db.prepare('SELECT COUNT(*) AS n FROM feed_subscriptions WHERE guild=?').get(g).n;
+    const pages = Math.ceil(total / 5);
+    if (!total) return i.editReply(quiet('No subscriptions yet. Use `/feed add` with a source and a channel.'));
+    if (page > pages) return i.editReply(quiet(`No subscriptions on page ${number(page)}. Choose a page from 1 to ${number(pages)}.`));
     const rows = c.db
       .prepare('SELECT * FROM feed_subscriptions WHERE guild=? ORDER BY id LIMIT 5 OFFSET ?')
       .all(g, (page - 1) * 5);
-    return i.editReply(
-      rows
-        .map((r) => `#${r.id} · ${r.kind} · ${r.account} → <#${r.channel}>${r.error ? ' · ' + r.error : ''}`)
-        .join('\n') || 'No subscriptions on this page.',
-    );
+    const fields = rows.map(r => ({
+      name: `#${r.id} · ${providers[r.kind] || 'Feed'}`,
+      value: `${clean(r.account, 510)} → <#${r.channel}>\n${r.error ? 'Delivery failed · Retry' : 'Next check'} ${r.next_check > Date.now() ? relative(r.next_check) : 'due now'}`,
+    }));
+    return i.editReply(panel(c, `Feed subscriptions · Page ${page}/${pages}`, 'Use the subscription ID with `/feed remove`.', fields));
   }
   if (action === 'remove') {
     const removed = c.db
       .prepare('DELETE FROM feed_subscriptions WHERE guild=? AND id=?')
       .run(g, i.options.getInteger('id', true));
-    return i.editReply(removed.changes ? 'Subscription removed.' : 'Subscription not found.');
+    return i.editReply(quiet(removed.changes ? `Removed subscription #${i.options.getInteger('id', true)}.` :
+      'Subscription not found. Check the ID with `/feed list`.'));
   }
   const kind = i.options.getString('provider', true);
   const account = i.options.getString('account', true).trim();
@@ -110,16 +151,17 @@ async function execute(i, c) {
         : 'Could not read this feed. Check its identifier and provider access.',
     );
   }
+  const nextCheck = Date.now() + 180000;
   const inserted = c.db
     .prepare(
       'INSERT INTO feed_subscriptions(guild,channel,kind,account,seen,next_check) VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING',
     )
-    .run(g, dest.id, kind, account, JSON.stringify(posts.map((p) => p.id)), Date.now() + 180000);
-  await i.editReply(
+    .run(g, dest.id, kind, account, JSON.stringify(posts.map((p) => p.id)), nextCheck);
+  await i.editReply(quiet(
     inserted.changes
-      ? `Subscription #${inserted.lastInsertRowid} added. New posts will appear in <#${dest.id}>.`
-      : 'This channel already follows that source.',
-  );
+      ? `Added subscription #${inserted.lastInsertRowid} · ${providers[kind]} · ${clean(account)}\nOnly new posts will appear in <#${dest.id}>. First check ${relative(nextCheck)}.`
+      : `<#${dest.id}> already follows this source. See \`/feed list\` for delivery status.`,
+  ));
 }
 
 async function deliver(row, c, now, read = entries) {
@@ -146,12 +188,7 @@ async function deliver(row, c, now, read = entries) {
       nonce,
       enforceNonce: true,
       allowedMentions: { parse: [] },
-      embeds: [
-        new EmbedBuilder()
-          .setAuthor({ name: (row.kind + ' · ' + row.account).slice(0, 256) })
-          .setTitle((post.title || 'New post').slice(0, 256))
-          .setURL(post.url),
-      ],
+      embeds: [postEmbed(row, post, c)],
     });
     ids.add(post.id);
     c.db
@@ -173,7 +210,7 @@ async function tick(client, c, now) {
       } catch {
         c.db
           .prepare(
-            "UPDATE feed_subscriptions SET next_check=?,error='Delivery failed; retry scheduled' WHERE id=?",
+            "UPDATE feed_subscriptions SET next_check=?,error='Delivery failed. Retry scheduled.' WHERE id=?",
           )
           .run(now + 300000, row.id);
       }

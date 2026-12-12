@@ -42,6 +42,29 @@ function fixture(t) {
   return { db, events, values, guild, role, actor, caller, me, source, dest, context, interaction, message, rule, put, event, run, members };
 }
 const sends = f => f.events.filter(e => e[0] === 'send');
+test('workflow errors identify the affected field without echoing submitted configuration', () => {
+  assert.throws(() => workflow({ event: 'message', actions: [{ type: 'send', channel: 'bad', text: 'ok' }] }), /actions\[0\].*channel.*double quotes/);
+  assert.throws(() => workflow({ event: 'message', conditions: { roles: [45] }, actions: [] }), /conditions.roles/);
+  assert.throws(() => embed({ fields: [{ name: 'ok', value: 'ok' }, { name: 'x', value: '' }] }), /fields\[1\].*Field value/);
+  assert.throws(() => parse('{"text":"PRIVATE",}', workflow), error => error.expose && /JSON.*double quotes/.test(error.message) && !error.message.includes('PRIVATE'));
+});
+
+test('workflow lists guide setup, page whole configurations and reject revoked staff', async t => {
+  const f = fixture(t); f.values.sub = 'list';
+  await f.run('workflow'); assert.match(f.events.at(-1)[1].content, /workflow set/);
+  await f.run('managedembed'); assert.match(f.events.at(-1)[1].content, /managedembed create/);
+  for (let j = 0; j < 12; j++) store(f.db).put(id.guild, 'rule', `flow${String(j).padStart(2, '0')}`, id.actor, f.rule(), j !== 0);
+  await f.run('workflow');
+  const list = f.events.at(-1)[1];
+  assert.match(list.content, /flow00.*disabled.*30s cooldown\nmessage → send/);
+  assert.doesNotMatch(list.content, /@everyone|flow11/);
+  const control = { ...f.interaction, isButton: () => true, customId: list.components[0].components[1].data.custom_id,
+    message: { author: f.me.user, flags: { has: () => true } }, async deferUpdate() {} };
+  await feature.component(control, f.context);
+  assert.match(f.events.at(-1)[1].content, /flow11/);
+  f.actor.permissions = new PermissionsBitField();
+  await assert.rejects(feature.component(control, f.context), /permission/);
+});
 test('workflow commands serialize with required options first and server permission defaults', () => {
   for (const c of feature.commands) {
     const data = c.data.toJSON(); assert.equal(data.dm_permission, false); assert.equal(data.default_member_permissions, String(P.ManageGuild));
@@ -59,6 +82,10 @@ test('schema bounds JSON, types, events, action count, fields and arbitrary URL 
 test('templates substitute once and keep interpolated embed text inside Discord limits', t => {
   const f = fixture(t); f.caller.user.username = '{server}';
   assert.equal(render('{user.name} {unknown} $(whoami)', f.event()), '{server} {unknown} $(whoami)');
+  const reply = render('**Message** {message.content}', f.event({ content: '## Fake\n@everyone [test](url) <t:1:R>' }));
+  assert.match(reply, /^\*\*Message\*\* \\## Fake/);
+  assert.doesNotMatch(reply, /@everyone|\[test\]\(url\)|<t:1:R>/);
+  assert.equal(render('{message.content}', f.event({ content: 'abc👩🏽‍🚀' }), 6), 'abc…');
   const spec = embed({ description: '{message.content}'.repeat(200), fields: Array.from({ length: 10 }, () => ({ name: '{server}', value: '{message.content}' })) });
   const rendered = renderEmbed(spec, f.event({ content: 'x'.repeat(1000) }));
   const total = rendered.description.length + rendered.fields.reduce((n, x) => n + x.name.length + x.value.length, 0);

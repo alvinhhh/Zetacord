@@ -3,10 +3,21 @@ const { sample: sampleGiveaway } = require('./giveaway-sampling');
 
 const MAX = 1_000_000_000;
 const DAY = 86_400_000;
+const CLAIMS = Object.freeze({
+  daily: Object.freeze({ cooldown: DAY, min: 100, max: 100 }),
+  work: Object.freeze({ cooldown: 3600000, min: 20, max: 50 }),
+});
 class InputError extends Error {}
 function requireValue(ok, message) { if (!ok) throw new InputError(message); }
 function integer(value, min, max) { return Number.isSafeInteger(value) && value >= min && value <= max; }
 function level(xp) { return Math.floor(Math.sqrt(xp / 100)); }
+function progress({ xp, level, next }) {
+  const floor = 100 * level ** 2;
+  const goal = Math.min(MAX, next);
+  const fraction = Math.max(0, Math.min(1, (xp - floor) / (goal - floor)));
+  const percent = Math.floor(100 * (xp - floor) / (goal - floor));
+  return { goal, remaining: goal - xp, fraction, percent, toCap: next > MAX };
+}
 
 function init(db) {
   db.exec(`
@@ -128,7 +139,9 @@ function settings(db, guild) {
     { xp_enabled: 0, xp_amount: 15, xp_cooldown: 60000 };
 }
 function configureXP(db, guild, enabled, amount = 15, cooldown = 60000) {
-  requireValue(typeof enabled === 'boolean' && integer(amount, 1, 100) && integer(cooldown, 15000, 3600000), 'Invalid XP settings.');
+  requireValue(typeof enabled === 'boolean', 'Choose whether to enable message XP.');
+  requireValue(integer(amount, 1, 100), 'Enter 1–100 XP per eligible message.');
+  requireValue(integer(cooldown, 15000, 3600000), 'Set the message cooldown to 15–3,600 seconds.');
   db.prepare(`INSERT INTO engagement_settings VALUES (?,?,?,?) ON CONFLICT(guild_id) DO UPDATE SET
     xp_enabled=excluded.xp_enabled,xp_amount=excluded.xp_amount,xp_cooldown=excluded.xp_cooldown`).run(guild, Number(enabled), amount, cooldown);
   return { enabled, amount, cooldown };
@@ -176,7 +189,7 @@ function adjustXP(db, guild, user, amount) {
   const current = member(db, guild, user);
   requireValue(current.opted_in, 'That member must enroll with /xp enroll before XP can be adjusted.');
   const xp = current.xp + amount;
-  requireValue(integer(xp, 0, MAX), `XP must stay between 0 and ${MAX}.`);
+  requireValue(integer(xp, 0, MAX), `XP must stay between 0 and ${MAX.toLocaleString('en-US')}.`);
   db.prepare('UPDATE engagement_members SET xp=? WHERE guild_id=? AND user_id=?').run(xp, guild, user);
   return { user, amount, xp, level: level(xp), previousLevel: level(current.xp) };
 }
@@ -228,7 +241,7 @@ function adjustPoints(db, guild, user, amount) {
   requireValue(integer(amount, -MAX, MAX) && amount !== 0, 'Enter a nonzero whole number.');
   ensureMember(db, guild, user);
   const points = member(db, guild, user).points + amount;
-  requireValue(integer(points, 0, MAX), `Points must stay between 0 and ${MAX}.`);
+  requireValue(integer(points, 0, MAX), `Points must stay between 0 and ${MAX.toLocaleString('en-US')}.`);
   db.prepare('UPDATE engagement_members SET points=? WHERE guild_id=? AND user_id=?').run(points, guild, user);
   return { user, points, amount };
 }
@@ -237,11 +250,11 @@ function claim(db, guild, user, kind, now) {
   ensureMember(db, guild, user);
   const current = member(db, guild, user);
   const column = kind === 'daily' ? 'daily_at' : 'work_at';
-  const cooldown = kind === 'daily' ? DAY : 3600000;
+  const { cooldown, min, max } = CLAIMS[kind];
   const availableAt = current[column] === null ? now : current[column] + cooldown;
-  requireValue(now >= availableAt, `Available <t:${Math.ceil(availableAt / 1000)}:R>.`);
-  const amount = kind === 'daily' ? 100 : randomInt(20, 51);
-  requireValue(current.coins + amount <= MAX, 'Your balance is at the limit. Spend coins before earning more.');
+  requireValue(now >= availableAt, `Available <t:${Math.ceil(availableAt / 1000)}:R>. Use \`/economy ${kind}\` then.`);
+  const amount = min === max ? max : randomInt(min, max + 1);
+  requireValue(current.coins + amount <= MAX, `This reward would exceed the balance limit. Leave room for ${max} coins before claiming.`);
   db.prepare(`UPDATE engagement_members SET coins=coins+?,${column}=? WHERE guild_id=? AND user_id=?`).run(amount, now, guild, user);
   return { amount, coins: current.coins + amount, availableAt: now + cooldown };
 }
@@ -249,7 +262,7 @@ function pay(db, guild, user, recipient, amount) {
   requireValue(user !== recipient && integer(amount, 1, MAX), 'Choose another member and a positive whole amount.');
   ensureMember(db, guild, user); ensureMember(db, guild, recipient);
   const sender = member(db, guild, user); const receiver = member(db, guild, recipient);
-  requireValue(sender.coins >= amount, 'You do not have enough coins.');
+  requireValue(sender.coins >= amount, `You do not have enough coins. You need ${(amount - sender.coins).toLocaleString('en-US')} more. Check \`/economy balance\`.`);
   requireValue(receiver.coins + amount <= MAX, 'The recipient balance is at the limit.');
   db.prepare('UPDATE engagement_members SET coins=coins-? WHERE guild_id=? AND user_id=?').run(amount, guild, user);
   db.prepare('UPDATE engagement_members SET coins=coins+? WHERE guild_id=? AND user_id=?').run(amount, guild, recipient);
@@ -257,8 +270,9 @@ function pay(db, guild, user, recipient, amount) {
 }
 function shop(db, guild) { return db.prepare('SELECT item_id,name,price FROM engagement_shop WHERE guild_id=? AND active=1 ORDER BY item_id LIMIT 25').all(guild); }
 function stock(db, guild, id, name, price) {
-  requireValue(/^[a-z0-9_-]{1,24}$/.test(id) && typeof name === 'string' && name.trim().length > 0 && name.length <= 60 && integer(price, 1, MAX),
-    'Use a 1–24 character item ID (a-z, 0-9, _ or -), a 1–60 character name and a positive price.');
+  requireValue(/^[a-z0-9_-]{1,24}$/.test(id), 'Use 1–24 lowercase letters, numbers, underscores or hyphens for the item ID.');
+  requireValue(typeof name === 'string' && name.trim().length > 0 && name.length <= 60, 'Enter an item name of 1–60 characters.');
+  requireValue(integer(price, 1, MAX), 'Set the item price to 1–1,000,000,000 whole coins.');
   const existing = db.prepare('SELECT active FROM engagement_shop WHERE guild_id=? AND item_id=?').get(guild, id);
   requireValue(existing?.active || shop(db, guild).length < 25, 'The shop can have at most 25 active items.');
   db.prepare(`INSERT INTO engagement_shop VALUES (?,?,?,?,1) ON CONFLICT(guild_id,item_id) DO UPDATE SET
@@ -272,11 +286,11 @@ function removeItem(db, guild, id) {
 function buy(db, guild, user, id, quantity) {
   requireValue(integer(quantity, 1, 100), 'Choose a quantity from 1 to 100.');
   const item = db.prepare('SELECT * FROM engagement_shop WHERE guild_id=? AND item_id=? AND active=1').get(guild, id);
-  requireValue(item, 'That shop item is unavailable.');
+  requireValue(item, 'That shop item is unavailable. Check the item ID with `/economy shop`.');
   const cost = item.price * quantity;
   ensureMember(db, guild, user);
   const current = member(db, guild, user);
-  requireValue(current.coins >= cost, 'You do not have enough coins.');
+  requireValue(current.coins >= cost, `You do not have enough coins. This costs ${cost.toLocaleString('en-US')} coins and you have ${current.coins.toLocaleString('en-US')}.`);
   const previous = db.prepare('SELECT quantity FROM engagement_inventory WHERE guild_id=? AND user_id=? AND item_id=?').get(guild, user, id)?.quantity || 0;
   requireValue(previous + quantity <= 1000000, 'Your inventory quantity is at the limit.');
   db.prepare('UPDATE engagement_members SET coins=coins-? WHERE guild_id=? AND user_id=?').run(cost, guild, user);
@@ -358,7 +372,9 @@ function listGiveaways(db, guild, status = 'active', page = 1) {
   return { rows, total, page };
 }
 function startGiveaway(db, guild, id, channel, message, prize, duration, count, now, options = {}) {
-  requireValue(typeof prize === 'string' && prize.trim().length > 0 && prize.length <= 200 && integer(duration, 60, 2592000) && integer(count, 1, 20), 'Invalid giveaway settings.');
+  requireValue(typeof prize === 'string' && prize.trim().length > 0 && prize.length <= 200, 'Enter a prize description of 1–200 characters.');
+  requireValue(integer(duration, 60, 2592000), 'Choose a duration from 1 minute to 30 days.');
+  requireValue(integer(count, 1, 20), 'Choose 1–20 winners.');
   requireValue(options.requiredRole == null || /^\d{1,24}$/.test(options.requiredRole), 'Invalid required role.');
   requireValue(options.bonusRole == null || /^\d{1,24}$/.test(options.bonusRole), 'Invalid bonus role.');
   requireValue(options.bonusRole ? (options.bonusWeight === undefined || integer(options.bonusWeight, 2, 100)) : options.bonusWeight === undefined,
@@ -378,11 +394,14 @@ function startGiveaway(db, guild, id, channel, message, prize, duration, count, 
 }
 function enter(db, guild, id, user, now, roles = []) {
   const row = giveaway(db, guild, id);
-  requireValue(row && row.status === 'open' && now < row.ends_at, 'This giveaway is closed or unavailable.');
+  requireValue(row, 'This giveaway is unavailable. Use `/giveaway list` to find active giveaways.');
+  requireValue(row.status !== 'paused', 'Entries are closed while this giveaway is paused. Try again when it resumes.');
+  requireValue(row.status !== 'cancelled', 'Entries are closed because this giveaway was cancelled.');
+  requireValue(row.status === 'open' && now < row.ends_at, 'Entries are closed. Use `/giveaway info` to check the draw.');
   const required = giveawayOptions(db, guild, id).required_role_id;
-  requireValue(!required || roles.includes(required), `You need <@&${required}> to enter this giveaway.`);
+  requireValue(!required || roles.includes(required), `You need <@&${required}> to enter this giveaway. Keep that role through the draw.`);
   const previous = db.prepare('SELECT 1 FROM engagement_entries WHERE guild_id=? AND giveaway_id=? AND user_id=?').get(guild, id, user);
-  if (previous) return { id, entered: true };
+  if (previous) return { id, entered: true, alreadyEntered: true };
   // Keep the deadline and capacity check in the insert itself, including for direct callers.
   const result = db.prepare(`INSERT INTO engagement_entries(guild_id,giveaway_id,user_id,entered_at)
     SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM engagement_giveaways WHERE guild_id=? AND giveaway_id=? AND status='open' AND ends_at>?)
@@ -456,7 +475,7 @@ function draw(db, guild, id, reroll, now, verifiedWeights) {
   return { id, winners, round };
 }
 
-module.exports = { MAX, DAY, InputError, requireValue, init, transaction, once, level, settings, configureXP, member,
+module.exports = { MAX, DAY, CLAIMS, InputError, requireValue, init, transaction, once, level, progress, settings, configureXP, member,
   optIn, earnXP, xpRules, configureXPRule, xpPolicy, adjustXP, voiceSettings, configureVoiceXP, rank, leaders, rewards, reward, adjustPoints, claim, pay, shop, stock, removeItem, buy, inventory,
   giveaway, giveawayOptions, giveawayWeight, giveawaySettings, giveawayStyle, configureGiveaways, findGiveaway, giveawayEntries, listGiveaways,
   startGiveaway, enter, leaveGiveaway, updateGiveaway, draw };

@@ -1,7 +1,8 @@
 'use strict';
 
-const { EmbedBuilder, PermissionFlagsBits: P } = require('discord.js');
-const { ModerationError, configuredGuild, display, truncate, assertMuteRoleRemoval } = require('./core');
+const { PermissionFlagsBits: P } = require('discord.js');
+const { ModerationError, configuredGuild, display, assertMuteRoleRemoval } = require('./core');
+const { caseID, logEmbed } = require('./display');
 const { getStore, closeStore } = require('./store');
 const { assertStaffAudience } = require('../administration/common');
 
@@ -31,18 +32,6 @@ function makeRecord(guild, target, actor, type, reason, extra = {}) {
   };
 }
 
-function logEmbed(record) {
-  const embed = new EmbedBuilder().setTitle(record.type).setColor(0x5865f2)
-    .addFields(
-      record.channelID ? { name: 'Target channel', value: truncate(`${record.channelName || 'Channel'} (${record.channelID})`, 1024) } :
-        { name: 'Target', value: truncate(`${record.userName} (${record.userID})`, 1024) },
-      { name: 'Moderator', value: truncate(`${record.mod} (${record.moderatorID || 'automatic'})`, 1024) },
-      { name: 'Reason', value: truncate(record.reason, 1024) || 'No reason recorded.' },
-    ).setTimestamp(record.createdAt || new Date());
-  if (record.duration) embed.addFields({ name: 'Duration', value: `${record.duration / 1000}s` });
-  return embed;
-}
-
 async function sendLog(guild, context, record) {
   const id = context.config.channel?.logs;
   if (!id) return true;
@@ -59,8 +48,11 @@ async function sendLog(guild, context, record) {
   } catch { return false; }
 }
 
-async function recordAction(store, guild, context, record) {
+const logWarning = 'The configured log channel could not be updated. Check channel.logs, staff-only access, and the bot’s View Channel, Send Messages and Embed Links permissions.';
+
+async function recordAction(store, guild, context, record, { includeCase = false } = {}) {
   const warnings = [];
+  let recorded;
   if (context.db) {
     const outbox = require('./case-outbox');
     let saved;
@@ -70,20 +62,23 @@ async function recordAction(store, guild, context, record) {
     if (saved) {
       try { pending = outbox.enqueue(context.db, saved); }
       catch {
-        try { await store.append(saved); }
+        try { await store.append(saved); recorded = saved; }
         catch { warnings.push('The action completed, but its case could not be saved.'); }
       }
     }
     if (pending) {
+      recorded = pending.record;
       try { await outbox.deliver(context, pending.id, store); }
       catch { warnings.push('The action completed. Its history was saved locally and will be retried.'); }
     }
   } else {
-    try { await store.append(record); }
+    try { recorded = await store.append(record); }
     catch { warnings.push('The action completed, but its history could not be saved.'); }
   }
-  if (!await sendLog(guild, context, record)) warnings.push('The configured log channel could not be updated.');
-  return warnings.length ? ` ${warnings.join(' ')}` : '';
+  const id = recorded && caseID(recorded);
+  if (!await sendLog(guild, context, id ? { ...record, _id: id } : record)) warnings.push(logWarning);
+  const receipt = includeCase && id ? `\nCase \`${id}\`` : '';
+  return receipt + (warnings.length ? `\n${warnings.join('\n')}` : '');
 }
 
 async function processDueMutes(client, context, store, now = new Date()) {
@@ -186,4 +181,4 @@ async function ready(client, context) {
   return handle;
 }
 
-module.exports = { exclusive, makeRecord, logEmbed, sendLog, recordAction, processDueMutes, ready };
+module.exports = { exclusive, makeRecord, logEmbed, logWarning, sendLog, recordAction, processDueMutes, ready };

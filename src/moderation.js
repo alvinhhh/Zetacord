@@ -2,13 +2,17 @@
 
 const { SlashCommandBuilder, PermissionFlagsBits: P, ChannelType, EmbedBuilder, MessageFlags } = require('discord.js');
 const { ModerationError, MAX_TIMEOUT, parseDuration, requirePermission, assertTarget,
-  assertRole, assertMuteRoleConfig, assertMuteRoleRemoval, assertSafeMuteRole, display, auditReason, configuredGuild, truncate } = require('./moderation/core');
+  assertRole, assertMuteRoleConfig, assertMuteRoleRemoval, assertSafeMuteRole, display, auditReason, configuredGuild } = require('./moderation/core');
 const { getStore } = require('./moderation/store');
-const { exclusive, makeRecord, recordAction, sendLog, ready } = require('./moderation/service');
+const { exclusive, makeRecord, recordAction, sendLog, logWarning, ready } = require('./moderation/service');
+const { identity, historyField } = require('./moderation/display');
+const { permissionName } = require('./administration/common');
+const { body, duration: formatDuration, plain, when } = require('./administration/display');
 
 const CHANNEL_TYPES = [ChannelType.GuildText, ChannelType.GuildAnnouncement];
 const LOCK_BITS = ['SendMessages', 'SendMessagesInThreads', 'CreatePublicThreads', 'CreatePrivateThreads'];
 const noMentions = { parse: [] };
+const subject = user => identity(display(user), user.id);
 
 const historyClears = require('./moderation/history-clears');
 const caseOutbox = require('./moderation/case-outbox');
@@ -65,14 +69,14 @@ function command(name, description, permission, options, action) {
         const [actor, bot] = await Promise.all([
           guild.members.fetch({ user: interaction.user.id, force: true }), guild.members.fetchMe({ force: true }),
         ]);
-        requirePermission(actor, permission, 'You do not have permission to use this command.');
+        requirePermission(actor, permission, `You do not have permission to use /${name}. Ask a moderator with ${permissionName(permission)} to run it.`);
         if (!readOnly.has(name)) reserveRequest(context.db, interaction);
         return action({ interaction, context, guild, actor, bot, permission });
       };
       const key = moderationKey(name, interaction);
       output = key ? await exclusive(key, run) : await run();
     } catch (error) {
-      const content = error instanceof ModerationError ? error.message : publicError(error);
+      const content = error instanceof ModerationError ? error.message : publicError(error, permission);
       const reply = { content, allowedMentions: noMentions };
       if (interaction.deferred || interaction.replied) return interaction.editReply(reply);
       return interaction.reply({ ...reply, flags: MessageFlags.Ephemeral });
@@ -92,9 +96,11 @@ function refusedByDiscord(error) {
     [50001, 50013, 10007, 10011].includes(Number(error?.code));
 }
 
-function publicError(error) {
+function publicError(error, permission) {
   const code = Number(error?.code);
-  if ([50001, 50013].includes(code)) return 'Discord denied the action. Check the bot’s permissions and role position.';
+  if ([50001, 50013].includes(code)) return `Discord denied the action. Check the bot’s ${permission ? permissionName(permission) : 'server permissions'}, channel overrides and highest role in Server Settings → Roles.`;
+  if (code === 10003) return 'That channel no longer exists. Select another channel in this server.';
+  if (code === 10011) return 'The configured role no longer exists. Check role.muted and the member’s current roles before retrying.';
   if (code === 10007) return 'That user is no longer a member of this server.';
   if (code === 10026) return 'That user is not banned from this server.';
   if (code === 11000) return 'A moderation operation is already recorded for this target. Review it before retrying.';
@@ -110,7 +116,7 @@ function reasonOption(data) {
 function memberReason(data) { userOption(data); reasonOption(data); }
 function reasonOf(interaction) {
   const reason = interaction.options.getString('reason', true).trim();
-  if (!reason) throw new ModerationError('Enter a reason.');
+  if (!plain(reason)) throw new ModerationError('Enter a reason for the moderation record.');
   return reason;
 }
 async function targetOf(env, user = env.interaction.options.getUser('user', true)) {
@@ -120,7 +126,7 @@ async function targetOf(env, user = env.interaction.options.getUser('user', true
 }
 async function logged(env, store, user, type, reason, message, extra) {
   return message + await recordAction(store, env.guild, env.context,
-    makeRecord(env.guild, user, env.interaction.user, type, reason, extra));
+    makeRecord(env.guild, user, env.interaction.user, type, reason, extra), { includeCase: true });
 }
 
 const commands = [];
@@ -134,33 +140,37 @@ for (const name of ['ban', 'softban', 'kick', 'warn']) {
   }, async env => {
     const user = env.interaction.options.getUser('user', true);
     const member = await targetOf(env, user);
-    if (name !== 'warn') requirePermission(env.bot, permission, 'The bot does not have permission to perform this action.');
+    if (name !== 'warn') requirePermission(env.bot, permission, `The bot needs ${permissionName(permission)} for /${name}. Grant it in Server Settings → Roles.`);
     const reason = reasonOf(env.interaction);
     const store = await getStore(env.context);
     if (name !== 'warn' && env.interaction.options.getBoolean('preview')) {
       const effect = { kick: 'Remove the member', ban: 'Ban the member and keep existing messages',
         softban: 'Ban the member, delete their last 24 hours of messages, then unban them' }[name];
-      return `Preview for ${display(user)} (${user.id})\n${effect}.\nReason: ${reason}\nRun /${name} without preview to apply it.`;
+      return [`**Preview · /${name}** · No changes made`, `**Member** · ${subject(user)}`,
+        `**Effect** · ${effect}.`, `**Reason** · ${body(reason, 1000)}`,
+        `Run \`/${name}\` without preview to apply it.`].join('\n');
     }
     const audit = auditReason(env.interaction.user, reason);
     let message;
-    if (name === 'kick') { await member.kick(audit); message = `Kicked ${display(user)}.`; }
+    if (name === 'kick') { await member.kick(audit); message = `Kicked ${subject(user)}.`; }
     if (name === 'ban' || name === 'softban') {
       await env.guild.bans.create(user.id, { reason: audit, deleteMessageSeconds: name === 'softban' ? 86400 : 0 });
       if (name === 'softban') {
         try { await env.guild.bans.remove(user.id, audit); }
         catch {
           return logged(env, store, user, 'Ban', `${reason} (softban unban failed)`,
-            `Banned ${display(user)}, but the unban failed. Use /unban to finish the softban.`);
+            `Banned ${subject(user)}, but the unban failed. Check \`/baninfo\`, then use \`/unban\` if the ban is still active.`);
         }
       }
-      message = `${name === 'ban' ? 'Banned' : 'Softbanned'} ${display(user)}.`;
+      message = name === 'ban' ? `Banned ${subject(user)}. Existing messages were kept.`
+        : `Softbanned ${subject(user)}. The ban was lifted after requesting deletion of the last 24 hours of messages.`;
     }
     if (name === 'warn') {
       // A warning is the saved record itself; a failed write must never report success.
-      const record = makeRecord(env.guild, user, env.interaction.user, 'Warn', reason);
-      await store.append(record);
-      return `Warning recorded for ${display(user)}.${await sendLog(env.guild, env.context, record) ? '' : ' The configured log channel could not be updated.'}`;
+      const record = caseOutbox.prepare(makeRecord(env.guild, user, env.interaction.user, 'Warn', reason));
+      try { await store.append(record); }
+      catch { throw new ModerationError('The warning could not be confirmed. Check /history before retrying to avoid a duplicate.'); }
+      return `Warning recorded for ${subject(user)}. No DM sent.\nCase \`${record._id}\`${await sendLog(env.guild, env.context, record) ? '' : `\n${logWarning}`}`;
     }
     return logged(env, store, user, { ban: 'Ban', softban: 'Softban', kick: 'Kick' }[name], reason, message);
   }));
@@ -174,7 +184,7 @@ commands.push(command('baninfo', 'Look up a current Discord ban by user ID', P.B
   const id = env.interaction.options.getString('user-id', true);
   if (!/^\d{17,20}$/.test(id)) throw new ModerationError('Enter a valid user ID.');
   const ban = await env.guild.bans.fetch({ user: id, force: true, cache: false });
-  return `Banned user · ${display(ban.user)} (${id})\nReason · ${ban.reason || 'No reason recorded.'}`;
+  return `**Banned user** · ${identity(display(ban.user), id)}\n**Reason** · ${body(ban.reason, 1200, 'No reason recorded.')}`;
 }));
 
 commands.push(command('unban', 'Unban a user by ID', P.BanMembers, data => {
@@ -187,8 +197,12 @@ commands.push(command('unban', 'Unban a user by ID', P.BanMembers, data => {
   const reason = reasonOf(env.interaction);
   const store = await getStore(env.context);
   const ban = await env.guild.bans.fetch({ user: id, force: true, cache: false });
+  const bannedUser = { id, username: ban?.user?.username || id };
+  if (env.context.db) {
+    require('./moderation/case-outbox').prepare(makeRecord(env.guild, bannedUser, env.actor, 'Unban', reason));
+  }
   await env.guild.bans.remove(id, auditReason(env.interaction.user, reason));
-  return logged(env, store, ban.user, 'Unban', reason, `Unbanned ${display(ban.user)}.`);
+  return logged(env, store, bannedUser, 'Unban', reason, `Unbanned ${subject(bannedUser)}. They can rejoin with an invite.`);
 }));
 
 commands.push(command('mute', 'Mute a member for a specified duration', P.ModerateMembers, data => {
@@ -213,10 +227,10 @@ commands.push(command('mute', 'Mute a member for a specified duration', P.Modera
     if (member.roles.cache.has(role.id)) throw new ModerationError('This member already has the muted role. Use /unmute before setting a new mute.');
   } else {
     requirePermission(env.bot, P.ModerateMembers, 'The bot needs Moderate Members to apply timeouts.');
-    if (!member.moderatable) throw new ModerationError('Discord does not allow the bot to time out this member.');
+    if (!member.moderatable) throw new ModerationError('Discord does not allow the bot to time out this member. Check the bot’s role position and the member’s Administrator permission.');
   }
   if (member.communicationDisabledUntilTimestamp > Date.now()) {
-    throw new ModerationError('This member already has an active timeout. Use /unmute before setting a new mute.');
+    throw new ModerationError(`This member already has an active timeout until ${when(member.communicationDisabledUntilTimestamp)}. Use /unmute before setting a new mute.`);
   }
   const store = await getStore(env.context);
   if (await store.getMute(env.guild.id, user.id)) throw new ModerationError('This member has a saved mute. Use /unmute before setting a new mute.');
@@ -231,7 +245,7 @@ commands.push(command('mute', 'Mute a member for a specified duration', P.Modera
     if (refusedByDiscord(error)) {
       try { await store.removeMute(env.guild.id, user.id); }
       catch { throw new ModerationError('Discord refused the mute. The pending deadline could not be cleared. Check /unmute before retrying.'); }
-      throw new ModerationError(publicError(error));
+      throw new ModerationError(publicError(error, role ? P.ManageRoles : P.ModerateMembers));
     }
     // A dropped connection can follow a successful Discord write. Keep the deadline for recovery.
     throw new ModerationError(`${publicError(error)} The mute deadline is saved; use /unmute to clear it.`);
@@ -240,7 +254,7 @@ commands.push(command('mute', 'Mute a member for a specified duration', P.Modera
   try { await store.activateMute(env.guild.id, user.id); }
   catch { warning = ' The mute deadline remains pending and will still be processed.'; }
   return await logged(env, store, user, 'Mute', reason,
-    `Muted ${display(user)} until ${expiresAt.toISOString()}.`, { duration }) + warning;
+    `Muted ${subject(user)} for **${formatDuration(duration)}** using ${role ? `<@&${role.id}>` : 'a Discord timeout'}.\nEnds ${when(expiresAt)}.`, { duration }) + warning;
 }));
 
 commands.push(command('unmute', 'Remove a mute or timeout from a member', P.ModerateMembers, memberReason, async env => {
@@ -267,9 +281,10 @@ commands.push(command('unmute', 'Remove a mute or timeout from a member', P.Mode
   }
   const timeout = member.communicationDisabledUntilTimestamp;
   const expectedTimeout = saved?.recovery?.timeoutUntil && new Date(saved.recovery.timeoutUntil).getTime();
+  let differentTimeout = false;
   let removeTimeout = timeout > Date.now() && (!saved?.recovery || timeout === expectedTimeout);
   if (timeout > Date.now() && saved?.recovery && timeout !== expectedTimeout) {
-    notices.push('A different Discord timeout remains active.');
+    differentTimeout = true;
   }
   if (removeTimeout) {
     remaining.timeoutUntil = new Date(timeout);
@@ -307,7 +322,7 @@ commands.push(command('unmute', 'Remove a mute or timeout from a member', P.Mode
       const fresh = await env.guild.members.fetch({ user: user.id, force: true });
       if (fresh?.guild?.id !== env.guild.id) throw new ModerationError('Select a member of this server.');
       if (fresh.communicationDisabledUntilTimestamp > Date.now() && fresh.communicationDisabledUntilTimestamp !== timeout) {
-        notices.push('A different Discord timeout remains active.');
+        differentTimeout = true;
       } else if (fresh.communicationDisabledUntilTimestamp > Date.now()) {
         await fresh.timeout(null, audit);
         completed.push('Removed timeout.');
@@ -323,11 +338,13 @@ commands.push(command('unmute', 'Remove a mute or timeout from a member', P.Mode
     catch { notices.push('The saved mute deadline could not be cleared; expiry processing will retry.'); }
   }
   const partial = failures.length > 0;
-  const message = [partial ? `Unmute incomplete for ${display(user)}.` : `Unmuted ${display(user)}.`,
-    ...completed, ...failures, ...notices].join(' ');
+  if (differentTimeout) notices.push('A different Discord timeout remains active.');
+  const status = partial ? 'Unmute incomplete for' : differentTimeout ? 'Previous mute reviewed for' : 'Unmuted';
+  const message = [`${status} ${subject(user)}.`, ...completed, ...failures, ...notices,
+    ...(partial ? ['Check the remaining restrictions before retrying `/unmute`.'] : [])].join('\n');
   const details = [...completed, ...failures, ...notices].join(' ');
   return logged(env, store, user, partial ? 'Unmute incomplete' : 'Unmute',
-    details ? `${reason} ${details}` : reason, message);
+    details ? `${reason} — ${details}` : reason, message);
 }));
 
 async function channelOf(env, permission) {
@@ -336,10 +353,10 @@ async function channelOf(env, permission) {
   if (channel?.guild?.id !== env.guild.id || !CHANNEL_TYPES.includes(channel.type)) {
     throw new ModerationError('Select a text or announcement channel in this server.');
   }
-  requirePermission(env.actor, P.ViewChannel, 'You cannot view that channel.', channel);
-  requirePermission(env.actor, permission, 'You do not have permission to moderate that channel.', channel);
-  requirePermission(env.bot, P.ViewChannel, 'The bot cannot view that channel.', channel);
-  requirePermission(env.bot, permission, 'The bot does not have permission to moderate that channel.', channel);
+  requirePermission(env.actor, P.ViewChannel, 'You cannot view that channel. Check View Channel in its permission overrides.', channel);
+  requirePermission(env.actor, permission, `You need ${permissionName(permission)} in <#${id}>. Check its permission overrides.`, channel);
+  requirePermission(env.bot, P.ViewChannel, `The bot cannot view <#${id}>. Grant it View Channel there.`, channel);
+  requirePermission(env.bot, permission, `The bot needs ${permissionName(permission)} in <#${id}>. Check its permission overrides.`, channel);
   return channel;
 }
 function channelOption(data) {
@@ -358,7 +375,7 @@ commands.push(command('purge', 'Delete up to 100 recent messages', P.ManageMessa
   const store = await getStore(env.context);
   const deleted = await channel.bulkDelete(amount, true);
   return logged(env, store, channel, 'Purge', reason,
-    `Deleted ${deleted.size} message${deleted.size === 1 ? '' : 's'} in ${channel.name}. Messages older than 14 days are skipped.`, { channelID: channel.id });
+    `Deleted ${deleted.size} message${deleted.size === 1 ? '' : 's'} in <#${channel.id}>.${deleted.size < amount ? ` Requested ${amount}. Messages older than 14 days are skipped.` : ''}`, { channelID: channel.id });
 }));
 
 for (const name of ['lock', 'unlock']) {
@@ -402,7 +419,7 @@ for (const name of ['lock', 'unlock']) {
         catch { throw new ModerationError('Channel permissions were restored, but the saved lock could not be cleared. Retry /unlock.'); }
       }
       return logged(env, store, channel, name === 'lock' ? 'Lock' : 'Unlock', reason,
-        `${name === 'lock' ? 'Locked' : 'Unlocked'} ${channel.name}.${name === 'lock' ? ' Members with explicit role or member overrides may still send messages.' : !saved ? ' Send Messages now inherits from server roles.' : ''}`, { channelID: channel.id });
+        `${name === 'lock' ? 'Locked' : 'Unlocked'} <#${channel.id}>.${name === 'lock' ? ' Members with explicit role or member overrides may still send messages.' : !saved ? ' Send Messages now inherits from server roles.' : ' Restored the saved permissions that were still locked.'}`, { channelID: channel.id });
     }));
 }
 
@@ -411,19 +428,19 @@ commands.push(command('history', 'View moderation history for a user', P.Moderat
   data.addIntegerOption(option => option.setName('page').setDescription('Page number').setMinValue(1));
 }, async env => {
   const user = env.interaction.options.getUser('user', true);
-  const page = env.interaction.options.getInteger('page') || 1;
+  const page = env.interaction.options.getInteger('page') ?? 1;
+  if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger((page - 1) * 5)) throw new ModerationError('Choose a history page starting at 1.');
   const { records, count } = await (await getStore(env.context)).history(env.guild.id, user.id, page, 5);
   const clear = historyClears.latest(env.context.db, env.guild.id, user.id);
+  const pages = Math.ceil(count / 5);
   if (!records.length) {
-    const message = count ? `No records on page ${page}. History has ${Math.ceil(count / 5)} pages.` : `No moderation history for ${display(user)}.`;
+    const message = count ? `No records on page ${page} for ${subject(user)}. Run \`/history\` with page ${pages} for the last page.` : `No moderation history for ${subject(user)}.`;
     return [message, clear].filter(Boolean).join('\n');
   }
-  const embed = new EmbedBuilder().setTitle(truncate(`History: ${display(user)}`, 256)).setColor(0x5865f2)
-    .setFooter({ text: [`Page ${page} of ${Math.ceil(count / 5)} · ${count} records`, clear].filter(Boolean).join('\n') });
-  for (const record of records) {
-    embed.addFields({ name: truncate(record.type || 'Record', 100),
-      value: truncate(`Moderator: ${record.mod || 'Unknown'}\nDate: ${record.date || 'Unknown'}\nReason: ${record.reason || 'No reason recorded.'}`, 900) });
-  }
+  const embed = new EmbedBuilder().setTitle('Moderation history').setColor(0x5865f2)
+    .setDescription([subject(user), clear].filter(Boolean).join('\n'))
+    .setFooter({ text: `Page ${page} of ${pages} · ${count} record${count === 1 ? '' : 's'}${page < pages ? ` · Next /history page:${page + 1}` : ''}` })
+    .addFields(records.map(historyField));
   return { embeds: [embed] };
 }));
 
@@ -450,7 +467,7 @@ commands.push(command('clearhistory', 'Delete moderation history for a user', P.
   const count = await historyClears.clear(env.context.db, store, env.guild.id, user.id, env.actor.id, env.interaction.id);
   const sent = await sendLog(env.guild, env.context,
     makeRecord(env.guild, user, env.interaction.user, 'Clear history', reason));
-  return `Deleted ${count} history record${count === 1 ? '' : 's'} for ${display(user)}. Active mute deadlines are retained.${sent ? '' : ' The configured log channel could not be updated.'}`;
+  return `Deleted ${count} history record${count === 1 ? '' : 's'} for ${subject(user)}. Active mute deadlines are retained.${sent ? '' : `\n${logWarning}`}`;
 }));
 
 module.exports = { commands, ready, init, tick };

@@ -1,7 +1,7 @@
 const { EmbedBuilder, Events, MessageFlags, PermissionFlagsBits: P } = require('discord.js');
 const { publicChannel } = require('./server-management/common');
 const { assertStaffAudience } = require('./administration/common');
-const { replyPrivately } = require('./interaction-error');
+const { interactionErrorMessage, replyPrivately } = require('./interaction-error');
 const { handleMessage } = require('./general');
 
 async function welcome(member, { config, db }) {
@@ -95,13 +95,9 @@ async function handleInteraction(i, context) {
       flags: MessageFlags.Ephemeral,
     });
   } catch (error) {
-    if (!error?.expose) logError('Interaction', error);
-    let content = 'Zetacord could not finish this action. Check the current state before trying again.';
-    if (error?.code === 50013 || error?.code === 50001)
-      content = 'Zetacord lacks access. Check its channel permissions and role position.';
-    if (error?.code === 50007) content = 'Discord could not deliver the direct message.';
-    if (error?.expose === true) content = error.message;
-    return replyPrivately(i, content);
+    const message = interactionErrorMessage(error);
+    if (!error?.expose || message !== error.message) logError('Interaction', error);
+    return replyPrivately(i, message);
   }
 }
 

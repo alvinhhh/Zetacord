@@ -1,6 +1,7 @@
 const { replyPrivately } = require('./interaction-error');
 const { SlashCommandBuilder, MessageFlags, PermissionFlagsBits: P, ActionRowBuilder, ButtonBuilder, ButtonStyle,
-  ModalBuilder, TextInputBuilder, TextInputStyle, escapeMarkdown } = require('discord.js');
+  ModalBuilder, TextInputBuilder, TextInputStyle } = require('discord.js');
+const { clean, number, relative, when, panel } = require('./engagement/display');
 const store = require('./engagement/store');
 const voiceXP = require('./engagement/voice');
 const giveawayDraws = require('./engagement/giveaways');
@@ -8,10 +9,9 @@ const { selfRole } = require('./administration/common');
 
 const privateReply = content => ({ content, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
 const text = content => ({ content, allowedMentions: { parse: [] } });
-const number = value => value.toLocaleString('en-US');
-const clean = value => escapeMarkdown(value).replace(/@/g, '@\u200b');
 const guildAllowed = (guild, context) => guild && (!context.config?.server?.id || context.config.server.id === guild.id);
 const input = store.requireValue;
+const units = (value, noun) => `${number(value)} ${noun}${value === 1 ? '' : 's'}`;
 function staff(i, roles = false) {
   input(i.memberPermissions?.has(P.ManageGuild), 'You need Manage Server permission.');
   if (roles) input(i.memberPermissions?.has(P.ManageRoles), 'You also need Manage Roles permission.');
@@ -25,8 +25,44 @@ async function person(i, user) {
   try { return await i.guild.members.fetch(user.id); }
   catch (error) { if (error.code !== 10007) throw error; input(false, 'That member is not in this server.'); }
 }
-function board(rows, title) {
-  return `${title}\n${rows.length ? rows.map((row, index) => `${index + 1}. <@${row.user_id}> — ${number(row.value)}`).join('\n') : 'No entries.'}`;
+function board(context, rows, unit, empty) {
+  const lines = rows.map((row, index) => {
+    const level = unit === 'XP' ? ` · Level ${number(store.level(row.value))}` : '';
+    const label = row.value === 1 && unit !== 'XP' ? unit.slice(0, -1) : unit;
+    return `**#${index + 1}**  <@${row.user_id}> · **${number(row.value)}** ${label}${level}`;
+  });
+  const title = unit === 'XP' ? 'XP' : unit === 'points' ? 'Points' : 'Coin';
+  return panel(context, `${title} leaderboard`, lines.join('\n') || empty);
+}
+function rates(db, guild) {
+  const text = store.settings(db, guild);
+  const voice = store.voiceSettings(db, guild);
+  return [
+    { name: 'Message XP', value: text.xp_enabled ? `${text.xp_amount} per eligible message · ${number(text.xp_cooldown / 1000)}s cooldown` : 'Off' },
+    { name: 'Voice XP', value: voice.enabled ? `${voice.amount} per minute with another eligible enrolled member. No XP while deafened, suppressed or in the AFK channel.` : 'Off' },
+  ];
+}
+function rankPanel(i, context, user) {
+  const row = store.rank(context.db, i.guildId, user.id);
+  const own = i.user.id === user.id;
+  const { goal, remaining, percent, toCap } = store.progress(row);
+  const next = toCap ? 'the XP cap' : `level ${number(row.level + 1)}`;
+  const fields = [
+    { name: 'Level', value: number(row.level), inline: true },
+    { name: 'Total XP', value: number(row.xp), inline: true },
+    { name: 'Server rank', value: row.opted_in ? `#${number(row.position)}` : 'Not enrolled', inline: true },
+    remaining ? { name: `${number(remaining)} XP to ${next}`, value: `${percent}% complete · Target ${number(goal)} XP` } :
+      { name: 'XP cap reached', value: `${number(goal)} XP` },
+  ];
+  if (own && !row.opted_in) fields.push({ name: 'Join the leaderboard', value: 'Use `/xp enroll` to earn XP where enabled. Check `/xp rules` for this server’s rates.' });
+  if (own && row.opted_in && remaining) {
+    const settings = store.settings(context.db, i.guildId);
+    if (!settings.xp_enabled && !store.voiceSettings(context.db, i.guildId).enabled)
+      fields.push({ name: 'Earning paused', value: 'Message and voice XP are off in this server.' });
+    else if (settings.xp_enabled && row.last_xp != null && row.last_xp + settings.xp_cooldown > Date.now())
+      fields.push({ name: 'Message cooldown', value: `Ends ${relative(row.last_xp + settings.xp_cooldown)}` });
+  }
+  return panel(context, 'XP rank', `<@${user.id}>`, fields);
 }
 function sub(command, name, description, options) {
   return command.addSubcommand(builder => { builder.setName(name).setDescription(description); options?.(builder); return builder; });
@@ -140,32 +176,42 @@ async function xpCommand(i, context) {
     staff(i);
     const result = mutate(i, context, 'xp:configure', () => store.configureXP(db, guild,
       i.options.getBoolean('enabled', true), i.options.getInteger('amount') ?? 15, (i.options.getInteger('cooldown') ?? 60) * 1000));
-    return `Message XP ${result.enabled ? 'enabled' : 'disabled'}. ${result.amount} XP per eligible message; ${result.cooldown / 1000}s cooldown. Members must enroll with /xp enroll.`;
+    return result.enabled ? `Message XP enabled. ${result.amount} XP per eligible message · ${number(result.cooldown / 1000)}s cooldown. Members join with \`/xp enroll\`.` :
+      'Message XP disabled. Existing XP and voice settings are unchanged.';
   }
   if (action === 'enroll' || action === 'withdraw') {
     mutate(i, context, `xp:${action}`, () => store.optIn(db, guild, i.user.id, action === 'enroll'));
-    return action === 'enroll' ? `Enrolled in XP.${store.settings(db, guild).xp_enabled ? '' : ' Message XP is currently disabled for this server.'}${store.voiceSettings(db, guild).enabled ? ' Voice XP is enabled.' : ''}` : 'XP earning stopped. You are hidden from the XP leaderboard. Existing XP and roles are retained.';
+    return action === 'enroll' ? panel(context, 'XP enrollment', 'You’re enrolled. Check `/xp rank` for progress or use `/xp withdraw` to leave.', rates(db, guild)) :
+      'XP earning stopped. You are hidden from the leaderboard. Your XP and roles are saved. Rejoin with `/xp enroll`.';
   }
-  if (action === 'rank') {
-    const user = target(i); const row = store.rank(db, guild, user.id);
-    return `<@${user.id}>\nLevel ${row.level} · ${number(row.xp)} XP · Next level: ${number(row.next)} XP\n${row.opted_in ? `Rank: ${number(row.position)}` : 'Not enrolled in message XP.'}`;
-  }
-  if (action === 'leaderboard') return board(store.leaders(db, guild, 'xp'), 'XP leaderboard');
+  if (action === 'rank') return rankPanel(i, context, target(i));
+  if (action === 'leaderboard') return board(context, store.leaders(db, guild, 'xp'), 'XP',
+    'No enrolled members have earned XP yet. Join with `/xp enroll` and check `/xp rules`.');
   if (action === 'rewards') {
     const rows = store.rewards(db, guild);
-    return rows.length ? rows.map(row => `Level ${row.level}: <@&${row.role_id}>`).join('\n') : 'No level rewards configured.';
+    return panel(context, 'Level rewards', rows.map(row => `**Level ${number(row.level)}** · <@&${row.role_id}> · ${number(100 * row.level ** 2)} XP`).join('\n') ||
+      'No level rewards yet. Staff can add a role with `/xp reward`.');
   }
   if (action === 'rules') {
     const page = i.options.getInteger('page') ?? 1; const rows = store.xpRules(db, guild);
-    const config = store.voiceSettings(db, guild);
-    return `XP rules · Page ${page}/${Math.max(1, Math.ceil(rows.length / 10))}\nVoice XP: ${config.enabled ? `${config.amount} per eligible minute` : 'disabled'}\n${rows.slice((page - 1) * 10, page * 10).map(row =>
-      `${row.kind === 'role' ? `<@&${row.target_id}>` : `<#${row.target_id}>`} · ${row.excluded ? 'excluded' : 'eligible'} · ×${row.multiplier / 100}`).join('\n') || 'No rules on this page.'}`;
+    const pages = Math.max(1, Math.ceil(rows.length / 10));
+    const rules = rows.slice((page - 1) * 10, page * 10).map(row => {
+      const target = row.kind === 'role' ? `<@&${row.target_id}>` : `<#${row.target_id}>`;
+      const rate = `×${row.multiplier / 100} XP`;
+      if (!row.excluded) return `${target} · ${rate}`;
+      return `${target} · excluded${row.multiplier === 100 ? '' : ` · ${rate} saved`}`;
+    });
+    const empty = page > pages ? `Page ${page} is empty. Choose page 1–${pages}.` :
+      'No exclusions or multipliers. Staff can set them with `/xp exclude` and `/xp multiplier`.';
+    return panel(context, 'XP rules', 'Join with `/xp enroll`. Exclusions override the highest matching role and channel multipliers, which multiply together.', [
+      ...rates(db, guild), { name: `Roles and channels${rules.length ? ` · Page ${page}/${pages}` : ''}`, value: rules.join('\n') || empty },
+    ]);
   }
   if (action === 'adjust') {
     staff(i); const user = i.options.getUser('member', true); await person(i, user);
     const result = mutate(i, context, 'xp:adjust', () => store.adjustXP(db, guild, user.id, i.options.getInteger('amount', true)));
     if (result.amount > 0) await grantXPRewards(i.guild, user.id, result, context);
-    return `<@${user.id}> now has ${number(result.xp)} XP (${result.amount > 0 ? '+' : ''}${number(result.amount)}). Level ${result.level}.`;
+    return `<@${user.id}> now has ${number(result.xp)} XP (${result.amount > 0 ? '+' : ''}${number(result.amount)}). Level ${number(result.level)}.`;
   }
   if (action === 'exclude' || action === 'multiplier') {
     staff(i);
@@ -180,51 +226,70 @@ async function xpCommand(i, context) {
     staff(i);
     const result = mutate(i, context, 'xp:voice', () => store.configureVoiceXP(db, guild,
       i.options.getBoolean('enabled', true), i.options.getInteger('amount') ?? 15));
-    return `Voice XP ${result.enabled ? 'enabled' : 'disabled'}. ${result.amount} XP per eligible minute. Requires enrollment and another eligible enrolled member in the channel.`;
+    return result.enabled ? `Voice XP enabled. ${result.amount} XP per eligible minute. Join with \`/xp enroll\` and stay in voice with another eligible enrolled member.` :
+      'Voice XP disabled. Existing XP and message settings are unchanged.';
   }
   staff(i, action === 'reward');
   const atLevel = i.options.getInteger('level', true);
   if (action === 'reward-remove') {
     mutate(i, context, 'xp:reward-remove', () => store.reward(db, guild, atLevel, null));
-    return `Reward removed for level ${atLevel}. Existing roles are retained.`;
+    return `Reward removed for level ${number(atLevel)}. Existing roles are retained.`;
   }
   const role = await checkedReward(i.guild, context, i.options.getRole('role', true).id);
   const actor = await i.guild.members.fetch(i.user.id);
   input(actor.permissions.has([P.ManageGuild, P.ManageRoles]), 'You need Manage Server and Manage Roles permissions.');
   input(actor.id === i.guild.ownerId || actor.roles.highest.comparePositionTo(role) > 0, 'Choose a role below your highest role.');
   mutate(i, context, 'xp:reward', () => store.reward(db, guild, atLevel, role.id));
-  return `Level ${atLevel} reward: <@&${role.id}>. Eligible members receive it on their next XP earning event.`;
+  return `Level ${number(atLevel)} reward · <@&${role.id}>. Eligible members receive it the next time they earn XP.`;
 }
 async function pointsCommand(i, context) {
   const action = i.options.getSubcommand(); const user = target(i);
-  if (action === 'balance') return `<@${user.id}> has ${number(store.member(context.db, i.guildId, user.id).points)} points.`;
-  if (action === 'leaderboard') return board(store.leaders(context.db, i.guildId, 'points'), 'Points leaderboard');
+  if (action === 'balance') return panel(context, 'Server points', `<@${user.id}> · **${units(store.member(context.db, i.guildId, user.id).points, 'point')}**`);
+  if (action === 'leaderboard') return board(context, store.leaders(context.db, i.guildId, 'points'), 'points', 'No points awarded yet. Staff can award points with `/points adjust`.');
   staff(i); await person(i, user);
   const result = mutate(i, context, 'points:adjust', () => store.adjustPoints(context.db, i.guildId, user.id, i.options.getInteger('amount', true)));
-  return `<@${result.user}> now has ${number(result.points)} points (${result.amount > 0 ? '+' : ''}${number(result.amount)}).`;
+  return `<@${result.user}> now has ${units(result.points, 'point')} (${result.amount > 0 ? '+' : ''}${number(result.amount)}).`;
 }
 async function economyCommand(i, context) {
   const action = i.options.getSubcommand(); const db = context.db; const guild = i.guildId;
-  if (action === 'balance') { const user = target(i); return `<@${user.id}> has ${number(store.member(db, guild, user.id).coins)} coins.`; }
-  if (action === 'leaderboard') return board(store.leaders(db, guild, 'coins'), 'Coins leaderboard');
+  if (action === 'balance') {
+    const user = target(i); const account = store.member(db, guild, user.id);
+    const fields = user.id !== i.user.id ? [] : Object.entries(store.CLAIMS).map(([kind, { cooldown, min, max }]) => {
+      const last = account[`${kind}_at`];
+      const room = store.MAX - account.coins;
+      let value = 'Ready now';
+      if (last !== null && last + cooldown > Date.now()) value = `Available ${relative(last + cooldown)}`;
+      else if (room < min) value = `Leave room for ${max} coins before claiming.`;
+      else if (room < max) value = `Work pays ${min}–${max} coins. Only ${room} fit before the cap.`;
+      return { name: `/economy ${kind}`, value, inline: true };
+    });
+    return panel(context, 'Coin balance', `<@${user.id}> · **${units(account.coins, 'coin')}**`, fields);
+  }
+  if (action === 'leaderboard') return board(context, store.leaders(db, guild, 'coins'), 'coins', 'No balances yet. Earn coins with `/economy daily` or `/economy work`.');
   if (action === 'daily' || action === 'work') {
     const result = mutate(i, context, `economy:${action}`, () => store.claim(db, guild, i.user.id, action, Date.now()));
-    return `Earned ${result.amount} coins. Balance: ${number(result.coins)}. Next claim <t:${Math.ceil(result.availableAt / 1000)}:R>.`;
+    return { content: `Earned **${number(result.amount)} coins**.`,
+      ...panel(context, action === 'daily' ? 'Daily reward' : 'Work reward', null, [
+        { name: 'Balance', value: units(result.coins, 'coin'), inline: true },
+        { name: 'Next claim', value: relative(result.availableAt), inline: true },
+      ]) };
   }
   if (action === 'pay') {
     const user = target(i); await person(i, user);
     const result = mutate(i, context, 'economy:pay', () => store.pay(db, guild, i.user.id, user.id, i.options.getInteger('amount', true)));
-    return `Transferred ${number(result.amount)} coins to <@${result.recipient}>. Balance: ${number(result.coins)}.`;
+    return panel(context, 'Transfer complete', `Sent **${units(result.amount, 'coin')}** to <@${result.recipient}>.`,
+      [{ name: 'Remaining balance', value: units(result.coins, 'coin') }]);
   }
   if (action === 'shop') {
     const page = i.options.getInteger('page') ?? 1;
-    const rows = store.shop(db, guild).slice((page - 1) * 10, page * 10);
-    return rows.length ? `Shop · Page ${page}\n${rows.map(row => `${row.item_id} · ${clean(row.name)} — ${number(row.price)} coins`).join('\n')}\nUse /economy buy with an item ID. Items are virtual inventory entries.` : 'No items on this shop page.';
+    const shop = store.shop(db, guild); const rows = shop.slice((page - 1) * 10, page * 10);
+    return rows.length ? `**Shop · Page ${page}/${Math.ceil(shop.length / 10)}**\n${rows.map(row => `\`${row.item_id}\` · ${clean(row.name)} · ${units(row.price, 'coin')}`).join('\n')}\nUse \`/economy buy\` with an item ID. Items are virtual.` :
+      shop.length ? 'No items on this page. Check `/economy shop` for the first page.' : 'The shop is empty. Staff can add items with `/economy stock`.';
   }
   if (action === 'stock') {
     staff(i);
     const result = mutate(i, context, 'economy:stock', () => store.stock(db, guild, i.options.getString('id', true), i.options.getString('name', true), i.options.getInteger('price', true)));
-    return `Shop item ${result.id}: ${clean(result.name)} — ${number(result.price)} coins.`;
+    return `Stocked **${clean(result.name)}** · \`${result.id}\` · ${units(result.price, 'coin')} each.`;
   }
   if (action === 'remove') {
     staff(i);
@@ -233,32 +298,68 @@ async function economyCommand(i, context) {
   }
   if (action === 'buy') {
     const result = mutate(i, context, 'economy:buy', () => store.buy(db, guild, i.user.id, i.options.getString('id', true), i.options.getInteger('quantity') ?? 1));
-    return `Bought ${result.quantity} × ${clean(result.name)} for ${number(result.cost)} coins. Balance: ${number(result.coins)}.`;
+    return panel(context, 'Purchase complete', `${number(result.quantity)} × **${clean(result.name)}** · ${units(result.cost, 'coin')}`,
+      [{ name: 'Remaining balance', value: units(result.coins, 'coin') }]);
   }
   const page = i.options.getInteger('page') ?? 1; const rows = store.inventory(db, guild, i.user.id, page);
-  return rows.length ? `Inventory · Page ${page}\n${rows.map(row => `${row.item_id} · ${clean(row.name)} × ${number(row.quantity)}`).join('\n')}` : 'No items on this inventory page.';
+  return rows.length ? `**Inventory · Page ${page}**\n${rows.map(row => `\`${row.item_id}\` · ${clean(row.name)} × ${number(row.quantity)}`).join('\n')}` :
+    page === 1 ? 'Your inventory is empty. Browse `/economy shop` and use `/economy buy` with an item ID.' : 'No items on this page. Open `/economy inventory` for the first page.';
 }
 
-function giveawayContent(row, options = {}) {
-  const winners = JSON.parse(row.winners);
-  let status;
-  if (row.status === 'ended') status = `Ended · Draw ${row.round}\n${winners.length ? `Winners: ${winners.map(id => `<@${id}>`).join(', ')}` : 'No eligible entries.'}`;
-  else if (row.status === 'cancelled') status = 'Cancelled · No winners selected.';
-  else {
-    const timer = row.status === 'drawing' ? 'Checking current member eligibility. Entries are closed.' : row.status === 'paused' ? `Paused · ${Math.ceil((options.remaining_ms || 0) / 60000)} minutes remaining` :
-      `Ends <t:${Math.ceil(row.ends_at / 1000)}:F> (<t:${Math.ceil(row.ends_at / 1000)}:R>)`;
-    status = `${timer}\nWinners: ${row.winner_count}\nOne entry per member.${options.required_role_id ? `\nRequired role when entering: <@&${options.required_role_id}> (rechecked at draw)` : ''}${options.bonus ? `\nBonus role at draw: <@&${options.bonus.role_id}> · weight ${options.bonus.weight}; other eligible members: 1.` : ''}`;
-  }
-  return `Giveaway ${row.giveaway_id}\n**${clean(row.prize)}**\n${status}`;
+function winnersText(winners, slots) {
+  if (!winners.length) return 'No eligible entries. No winners selected.';
+  const label = winners.length === 1 ? 'Winner' : 'Winners';
+  const fewer = winners.length < slots ? `\nOnly ${winners.length} of ${slots} spots could be filled by eligible entrants.` : '';
+  return `**${label}** · ${winners.map(id => `<@${id}>`).join(', ')}${fewer}`;
 }
-function giveawayDisplay(row, options = {}) {
-  const content = giveawayContent(row, options);
+function giveawayOpen(row, now) { return row.status === 'open' && now < row.ends_at; }
+function giveawayContent(row, options = {}, now = Date.now()) {
+  const lines = [`**${clean(row.prize)}**`];
+  if (row.status === 'ended') {
+    lines.push(`Ended ${when(row.ends_at)} · Draw ${row.round}${row.round > 1 ? ' (reroll)' : ''}`,
+      winnersText(JSON.parse(row.winners), row.winner_count));
+  } else if (row.status === 'cancelled') lines.push('**Cancelled** · No winners selected.');
+  else {
+    const minutes = Math.ceil((options.remaining_ms || 0) / 60000);
+    if (row.status === 'drawing') lines.push('**Entries closed** · Checking member eligibility.');
+    else if (row.status === 'paused') lines.push(`**Paused** · ${number(minutes)} ${minutes === 1 ? 'minute' : 'minutes'} remaining after resume`);
+    else if (giveawayOpen(row, now)) lines.push(`**Ends** ${when(row.ends_at)}`);
+    else lines.push(`**Entries closed** ${when(row.ends_at)} · Awaiting draw.`);
+    lines.push(`${units(row.winner_count, 'winner')} · One entry per member.`);
+    if (options.required_role_id) lines.push(`Required role when entering: <@&${options.required_role_id}> (also required at the draw)`);
+    if (options.bonus) lines.push(`<@&${options.bonus.role_id}> at draw · weight ${options.bonus.weight} · all other eligible entries have weight 1.`);
+  }
+  if (options.total != null) lines.push(`Entries: ${number(options.total)}`);
+  lines.push(`Giveaway ID · \`${row.giveaway_id}\``);
+  return lines.join('\n');
+}
+function giveawayLink(row) {
+  return `https://discord.com/channels/${row.guild_id}/${row.channel_id}/${row.message_id}`;
+}
+function entryStatus(db, guild, id, user) {
+  return db.prepare('SELECT 1 FROM engagement_entries WHERE guild_id=? AND giveaway_id=? AND user_id=?').get(guild, id, user);
+}
+async function enterGiveaway(i, context, id) {
+  const db = context.db, guild = i.guildId;
+  const roles = await giveawayEntryRoles(i, context, id);
+  const result = mutate(i, context, 'giveaway:enter', () => store.enter(db, guild, id, i.user.id, Date.now(), roles));
+  const row = store.giveaway(db, guild, id);
+  const required = store.giveawayOptions(db, guild, id).required_role_id;
+  const status = result.alreadyEntered ? 'Already entered. You still have one entry.' : 'Entry saved.';
+  const total = store.giveawayEntries(db, guild, id);
+  const details = `**${clean(row.prize)}** · ${number(total)} ${total === 1 ? 'entry' : 'entries'}`;
+  if (!entryStatus(db, guild, id, i.user.id) || row.status !== 'open' || row.ends_at <= Date.now())
+    return `${details}\nCheck your current entry with \`/giveaway info id:${id}\`.`;
+  return `${status} ${details}\nEnds ${when(row.ends_at)}.${required ? ` Keep <@&${required}> through the draw.` : ''}\nWithdraw with \`/giveaway leave id:${id}\`.`;
+}
+function giveawayDisplay(row, options, now) {
+  const content = giveawayContent(row, options, now);
   const button = new ButtonBuilder().setCustomId(`eng:giveaway:${row.giveaway_id}`)
     .setLabel(options.button_label || 'Enter giveaway').setStyle(ButtonStyle.Primary);
   if (options.button_emoji) button.setEmoji(options.button_emoji);
   return { ...text(options.color == null ? content : ''),
-    ...(options.color == null ? {} : { embeds: [{ color: options.color, description: content }] }),
-    components: row.status === 'open' ? [new ActionRowBuilder().addComponents(button)] : [] };
+    ...(options.color == null ? {} : { embeds: [{ title: 'Giveaway', color: options.color, description: content }] }),
+    components: giveawayOpen(row, now) ? [new ActionRowBuilder().addComponents(button)] : [] };
 }
 const delivering = new WeakMap();
 async function deliver(client, context, guild, id, now, edit) {
@@ -271,7 +372,8 @@ async function deliver(client, context, guild, id, now, edit) {
     if (!row) return false;
     if (row.displayed_version >= row.version) return true;
     if (row.delivery_at > now) return false;
-    const display = giveawayDisplay(row, { ...store.giveawayOptions(db, guild, id), ...store.giveawayStyle(db, guild, id), bonus: store.giveawayWeight(db, guild, id) });
+    const display = giveawayDisplay(row, { ...store.giveawayOptions(db, guild, id), ...store.giveawayStyle(db, guild, id),
+      bonus: store.giveawayWeight(db, guild, id), total: row.status === 'ended' ? store.giveawayEntries(db, guild, id) : null }, now);
     if (edit) await edit(display);
     else {
       const channel = await client.channels.fetch(row.channel_id);
@@ -285,8 +387,16 @@ async function deliver(client, context, guild, id, now, edit) {
     return true;
   } catch (error) {
     const row = store.giveaway(db, guild, id);
-    if (row) db.prepare('UPDATE engagement_giveaways SET delivery_attempts=delivery_attempts+1,delivery_at=? WHERE guild_id=? AND giveaway_id=?')
-      .run(now + Math.min(3600000, 60000 * 2 ** Math.min(row.delivery_attempts, 6)), guild, id);
+    const code = Number(error?.code ?? error?.rawError?.code);
+    const permanent = code === 10003 || code === 10008 || code === 10013 ||
+      ((code === 50001 || code === 50013) && (row?.delivery_attempts ?? 0) >= 20);
+    if (row && permanent) {
+      db.prepare('UPDATE engagement_giveaways SET displayed_version=MAX(displayed_version,?),delivery_at=0 WHERE guild_id=? AND giveaway_id=?')
+        .run(row.version, guild, id);
+    } else if (row) {
+      db.prepare('UPDATE engagement_giveaways SET delivery_attempts=delivery_attempts+1,delivery_at=? WHERE guild_id=? AND giveaway_id=?')
+        .run(now + Math.min(3600000, 60000 * 2 ** Math.min(row.delivery_attempts, 6)), guild, id);
+    }
     context.logger?.warn?.('Giveaway message update failed', error);
     return false;
   } finally { locks.delete(key); }
@@ -377,26 +487,33 @@ async function giveawayCommand(i, context) {
   if (action === 'list') {
     const status = i.options.getString('status') ?? 'active'; const page = i.options.getInteger('page') ?? 1;
     const { rows, total } = store.listGiveaways(db, guild, status, page);
-    return `Giveaways · ${status} · Page ${page}/${Math.max(1, Math.ceil(total / 10))}\n${rows.length ? rows.map(row =>
-      `[${row.giveaway_id}](https://discord.com/channels/${guild}/${row.channel_id}/${row.message_id}) · ${row.status} · ${clean(row.prize.slice(0, 20))}`).join('\n') : 'No giveaways on this page.'}`;
+    const pages = Math.ceil(total / 10);
+    if (!rows.length) return total ? `No giveaways on page ${page}. Choose a page from 1 to ${pages}.` :
+      `No ${status === 'all' ? '' : status + ' '}giveaways yet. ${status === 'active' || status === 'all' ? 'Staff can create one with \`/giveaway wizard\`.' : 'Use \`/giveaway list\` to see active giveaways.'}`;
+    return `**Giveaways · ${status} · Page ${page}/${pages}**\n` + rows.map(row => {
+      const state = giveawayOpen(row, Date.now()) ? `Ends ${relative(row.ends_at)}` : row.status === 'open' ? 'awaiting draw' : row.status;
+      const prefix = `[${row.giveaway_id}](${giveawayLink(row)}) · ${state} · `;
+      return prefix + clean(row.prize, Math.min(70, 192 - prefix.length));
+    }).join('\n');
   }
   const row = store.findGiveaway(db, guild, i.options.getString('id', true));
-  input(row, 'Giveaway not found in this server.');
+  input(row, 'Giveaway not found in this server. Copy the announcement link or choose an ID from `/giveaway list`.');
   const id = row.giveaway_id;
   if (action === 'info') {
-    const entered = db.prepare('SELECT 1 FROM engagement_entries WHERE guild_id=? AND giveaway_id=? AND user_id=?').get(guild, id, i.user.id);
+    const entered = entryStatus(db, guild, id, i.user.id);
     const job = giveawayDraws.job(db, guild, id);
-    return `${giveawayContent(row, { ...store.giveawayOptions(db, guild, id), bonus: store.giveawayWeight(db, guild, id) })}\nEntries: ${number(store.giveawayEntries(db, guild, id))}\nYour entry: ${entered ? 'saved' : 'none'}${job ? `\nEligibility check pending${job.next_at ? ` · Retry <t:${Math.ceil(job.next_at / 1000)}:R>` : ''}.` : ''}\nhttps://discord.com/channels/${guild}/${row.channel_id}/${row.message_id}`;
+    const open = giveawayOpen(row, Date.now());
+    const next = entered && (open || row.status === 'paused') ? ` · \`/giveaway leave id:${id}\`` :
+      !entered && open ? ` · \`/giveaway enter id:${id}\`` : '';
+    return `${giveawayContent(row, { ...store.giveawayOptions(db, guild, id), bonus: store.giveawayWeight(db, guild, id) })}\nEntries: ${number(store.giveawayEntries(db, guild, id))} · Your entry: ${entered ? 'saved' : 'none'}${next}${job ? `\nEligibility check pending${job.next_at ? ` · Retry ${relative(job.next_at)}` : ''}.` : ''}\n[View announcement](${giveawayLink(row)})`;
   }
   if (action === 'enter') {
     input(!i.user.bot, 'Bots cannot enter giveaways.');
-    const roles = await giveawayEntryRoles(i, context, id);
-    mutate(i, context, 'giveaway:enter', () => store.enter(db, guild, id, i.user.id, Date.now(), roles));
-    return `Entry saved for giveaway ${clean(id)}.`;
+    return enterGiveaway(i, context, id);
   }
   if (action === 'leave') {
     mutate(i, context, 'giveaway:leave', () => store.leaveGiveaway(db, guild, id, i.user.id, Date.now()));
-    return `Entry withdrawn from giveaway ${clean(id)}.`;
+    return `Entry withdrawn from **${clean(row.prize)}**. ${row.status === 'paused' ? 'Entries reopen when the giveaway resumes.' : `You can re-enter before ${when(row.ends_at)}.`}`;
   }
   staff(i);
   if (['pause', 'resume', 'cancel', 'edit'].includes(action)) {
@@ -409,7 +526,9 @@ async function giveawayCommand(i, context) {
     }
     mutate(i, context, `giveaway:${action}`, () => store.updateGiveaway(db, guild, id, action, Date.now(), changes));
     const sent = await deliver(i.client, context, guild, id, Date.now());
-    return `Giveaway ${clean(id)} ${action === 'edit' ? 'updated' : action === 'cancel' ? 'cancelled' : action === 'pause' ? 'paused' : 'resumed'}.${sent ? '' : '\nAnnouncement update pending.'}`;
+    const current = store.giveaway(db, guild, id);
+    const verb = { edit: 'updated', cancel: 'cancelled', pause: 'paused', resume: 'resumed' }[action];
+    return `Giveaway ${verb}. [View announcement](${giveawayLink(current)})\n${giveawayContent(current, { ...store.giveawayOptions(db, guild, id), bonus: store.giveawayWeight(db, guild, id) })}${sent ? '' : '\nAnnouncement update pending.'}`;
   }
   input(action === 'end' || action === 'reroll', 'Unknown giveaway action.');
   return runGiveawayDraw(i, context, id, action);
@@ -421,10 +540,16 @@ async function runGiveawayDraw(i, context, id, action) {
     await giveawayDraws.perform(i.client, context, guild, id, Date.now(), i.guild);
     result = giveawayDraws.receipt(db, guild, i.id);
   }
-  if (result.error) return `Giveaway ${clean(id)} · ${result.error}`;
+  const row = store.giveaway(db, guild, id);
+  const summary = `**${clean(row.prize)}** · [View announcement](${giveawayLink(row)})`;
+  if (result.error) return `${summary}\n${result.error}`;
   const sent = await deliver(i.client, context, guild, id, Date.now());
-  if (result.pending) return `Giveaway ${clean(id)} · Eligibility check pending. Entries are closed. The bot will retry automatically.${action === 'reroll' ? ' Previous winners are unchanged.' : ''}${sent ? '' : '\nAnnouncement update pending.'}`;
-  return `Giveaway ${clean(id)} · Draw ${result.round}\n${result.winners.length ? `Winners: ${result.winners.map(user => `<@${user}>`).join(', ')}` : 'No eligible entries.'}${sent ? '' : '\nAnnouncement update pending.'}`;
+  const pending = sent ? '' : '\nAnnouncement update pending.';
+  if (result.pending) {
+    const job = giveawayDraws.job(db, guild, id);
+    return `${summary}\nEligibility check pending. Entries are closed.${job?.next_at ? ` Automatic retry ${relative(job.next_at)}.` : ''}${action === 'reroll' ? ' Previous winners are unchanged.' : ''}${pending}`;
+  }
+  return `${summary}\nDraw ${result.round}${result.round > 1 ? ' · Reroll excludes all previous winners' : ''}\n${winnersText(result.winners, row.winner_count)}${pending}`;
 }
 async function rerollMessage(i, context) {
   input(i.deferred && i.guild?.id === i.guildId && guildAllowed(i.guild, context), 'Use this action in the configured server.');
@@ -446,7 +571,11 @@ async function giveawayEntryRoles(i, context, id) {
   // The interaction's cached roles may predate a role change; fetch the member before writing.
   let member;
   try { member = await i.guild.members.fetch({ user: i.user.id, force: true }); }
-  catch (error) { if (error.code !== 10007) throw error; input(false, 'You are no longer in this server.'); }
+  catch (error) {
+    if (error.code === 10007) input(false, 'You are no longer in this server.');
+    context.logger?.warn?.('Giveaway entry role check failed', error);
+    input(false, 'Your server roles could not be verified. No entry was added. Try again.');
+  }
   input(member && !member.user?.bot && member.roles?.cache, 'Your server roles could not be verified. Try again.');
   return [...member.roles.cache.keys()];
 }
@@ -462,7 +591,7 @@ function command(data, execute) {
       if (publicReply) { staff(i); canPost(i, context); }
       await i.deferReply(publicReply ? { allowedMentions: { parse: [] } } : { flags: MessageFlags.Ephemeral });
       const content = await execute(i, context);
-      if (content !== null) await i.editReply(text(content));
+      if (content !== null) await i.editReply(typeof content === 'string' ? text(content) : content);
     } catch (error) {
       if (!(error instanceof store.InputError) && error?.code !== 'USER_INPUT') throw error;
       if (!publicReply && (i.deferred || i.replied)) await i.editReply(text(error.message));
@@ -531,9 +660,7 @@ async function component(i, context) {
     const row = store.giveaway(context.db, i.guildId, id);
     input(row && row.message_id === i.message.id && row.channel_id === i.channelId && i.message.author.id === i.client.user.id,
       'This giveaway control is unavailable.');
-    const roles = await giveawayEntryRoles(i, context, id);
-    mutate(i, context, 'giveaway:enter', () => store.enter(context.db, i.guildId, id, i.user.id, Date.now(), roles));
-    await i.editReply(text('Your giveaway entry is saved.'));
+    await i.editReply(text(await enterGiveaway(i, context, id)));
   } catch (error) {
     if (!(error instanceof store.InputError)) throw error;
     if (i.deferred || i.replied) await i.editReply(text(error.message));

@@ -199,3 +199,127 @@ test('authorized shop and giveaway forms share Discord command state and escape 
   f.revoke();
   assert.equal((await post('/shop/save',{id:'key',name:'Key',price:'5'})).status,403);
 });
+
+test('dashboard empty states, navigation and stale activity pages give a recovery path', async t => {
+  const f = await fixture(t);
+  const { cookie } = await f.login();
+  const overview = await f.request('/', { cookie });
+  assert.match(overview.body, /Message XP<\/h2><strong>Off/);
+  assert.match(overview.body, /No recorded activity yet/);
+  assert.match(overview.body, /href="#main">Skip to content/);
+  assert.match(overview.body, /href="\/" aria-current="page"/);
+  assert.match((await f.request('/shop', { cookie })).body, /No items yet.*\/economy shop/);
+  assert.match((await f.request('/settings', { cookie })).body, /\/xp enroll/);
+  assert.match((await f.request('/giveaways', { cookie })).body, /Existing giveaways keep/);
+  const empty = await f.request('/activity?page=10000', { cookie });
+  assert.match(empty.body, /Return to recent activity/);
+  assert.doesNotMatch(empty.body, /page=10001/);
+  const css = await f.request('/assets/dashboard.css');
+  assert.match(css.body, /:focus-visible/);
+  assert.match(css.body, /@media\(max-width:650px\)/);
+});
+
+test('a real dashboard save produces one scoped confirmation, readable ledger units and grouped totals', async t => {
+  const f = await fixture(t);
+  const { cookie } = await f.login(), csrf = await f.csrf(cookie);
+  const path = '/settings?saved=1';
+  assert.doesNotMatch((await f.request(path, { cookie })).body, /role="status"/);
+  const save = await f.request('/settings/xp', { method: 'POST', cookie, headers: { Origin: ORIGIN },
+    body: `csrf=${csrf}&enabled=on&amount=25&cooldown=60` });
+  assert.equal(save.headers.location, path);
+  assert.doesNotMatch((await f.request('/giveaways?saved=1', { cookie })).body, /role="status"/);
+  const result = await f.request(path, { cookie });
+  assert.match(result.body, /role="status">XP settings saved. Message XP is on/);
+  assert.doesNotMatch((await f.request(path, { cookie })).body, /role="status"/);
+  store.adjustPoints(f.db, GUILD, USER, 123456);
+  assert.match((await f.request('/', { cookie })).body, /123,456/);
+  const ledger = await f.request('/activity', { cookie });
+  assert.match(ledger.body, /<time datetime="2027-01-15T08:00:00.000Z">2027-01-15 08:00:00<\/time>/);
+  assert.match(ledger.body, /<td>XP settings<\/td><td>Enabled · Amount 25 · 60s cooldown/);
+  assert.doesNotMatch(ledger.body, /60000|dashboard:xp-settings/);
+});
+
+test('invalid submissions keep escaped form input and current navigation after origin and CSRF checks', async t => {
+  const f = await fixture(t);
+  const { cookie } = await f.login(), csrf = await f.csrf(cookie);
+  const post = (path, values) => f.request(path, { method: 'POST', cookie, headers: { Origin: ORIGIN },
+    body: new URLSearchParams({ csrf, ...values }).toString() });
+  const bad = '"><script>alert(1)</script>';
+  const cases = [
+    ['/settings/xp', { enabled: 'on', amount: '22', cooldown: '12' }, /name="amount"[^>]+value="22"/],
+    ['/shop/save', { id: 'game', name: bad, price: '0' }, /value="&quot;&gt;&lt;script&gt;alert/],
+    ['/giveaways/style', { color: 'oops', emoji: '🎁', label: bad }, /value="🎁"/],
+  ];
+  for (const [path, data, pattern] of cases) {
+    const response = await post(path, data);
+    assert.equal(response.status, 400);
+    assert.match(response.body, /role="alert"/);
+    assert.match(response.body, /aria-current="page"/);
+    assert.match(response.body, pattern);
+    assert.ok(response.body.includes(`action="${path}"`));
+    assert.doesNotMatch(response.body, /<script>|server-secret|private-access-token/);
+  }
+  const rejected = await post('/shop/save', { id: 'rope', name: 'DoNotEcho', price: '2', csrf: 'wrong' });
+  assert.equal(rejected.status, 403);
+  assert.doesNotMatch(rejected.body, /DoNotEcho|name="csrf"/);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM engagement_receipts').get().n, 0);
+  assert.equal(store.shop(f.db, GUILD).length, 0);
+  assert.equal(store.settings(f.db, GUILD).xp_enabled, 0);
+});
+
+test('shop edit links load only current guild items and removal requires an explicit form submission', async t => {
+  const f = await fixture(t);
+  const { cookie } = await f.login(), csrf = await f.csrf(cookie);
+  store.stock(f.db, GUILD, 'rope', 'Rope & "tools"', 20);
+  store.stock(f.db, OTHER, 'elsewhere', 'PRIVATE', 30);
+  const shop = await f.request('/shop', { cookie });
+  assert.match(shop.body, /href="\/shop\?edit=rope#item-editor"/);
+  assert.match(shop.body, /<details><summary aria-label="Remove rope">Remove/);
+  assert.match(shop.body, /<form action="\/shop\/remove" method="post">/);
+  const edit = await f.request('/shop?edit=rope', { cookie });
+  assert.match(edit.body, /value="rope" readonly/);
+  assert.match(edit.body, /value="Rope &amp; &quot;tools&quot;"/);
+  assert.match(edit.body, /name="price"[^>]*value="20"/);
+  assert.match(edit.body, /href="\/shop">Cancel/);
+  const other = await f.request('/shop?edit=elsewhere', { cookie });
+  assert.equal(other.status, 404);
+  assert.doesNotMatch(other.body, /PRIVATE/);
+  assert.match(other.body, /href="\/shop">Shop/);
+  assert.equal(store.shop(f.db, GUILD).length, 1);
+  f.revoke();
+  const denied = await f.request('/shop/remove', { cookie, method: 'POST', headers: { Origin: ORIGIN }, body: `csrf=${csrf}&id=rope` });
+  assert.equal(denied.status, 403);
+  assert.equal(store.shop(f.db, GUILD).length, 1);
+});
+
+test('activity pages contain complete ordered rows and omit private receipt fields', async t => {
+  const f = await fixture(t);
+  const { cookie } = await f.login();
+  const insert = f.db.prepare('INSERT INTO engagement_receipts VALUES (?,?,?,?,?,?)');
+  for (let index = 0; index < 51; index++) {
+    insert.run(GUILD, String(index), 'economy:daily', USER, JSON.stringify({ coins: index, private: 'SECRET' }), 1800000000123 + index);
+  }
+  const first = await f.request('/activity', { cookie });
+  assert.match(first.body, /rel="next" href="\/activity\?page=2"/);
+  assert.equal(first.body.match(/<td>Daily claim<\/td>/g).length, 50);
+  assert.match(first.body, /Coins 50/);
+  assert.doesNotMatch(first.body, /Coins 0<|SECRET|\.123Z UTC/);
+  const second = await f.request('/activity?page=2', { cookie });
+  assert.match(second.body, /rel="prev" href="\/activity\?page=1"/);
+  assert.match(second.body, /Coins 0</);
+  assert.doesNotMatch(second.body, /rel="next"|SECRET/);
+});
+
+test('a stale shop removal is explained without a second receipt or false success notice', async t => {
+  const f = await fixture(t);
+  const { cookie } = await f.login(), csrf = await f.csrf(cookie);
+  store.stock(f.db, GUILD, 'rope', 'Rope', 20);
+  const remove = () => f.request('/shop/remove', { cookie, method: 'POST', headers: { Origin: ORIGIN }, body: `csrf=${csrf}&id=rope` });
+  assert.equal((await remove()).status, 303);
+  assert.match((await f.request('/shop?saved=1', { cookie })).body, /Removed item rope/);
+  const second = await remove();
+  assert.equal(second.status, 400);
+  assert.match(second.body, /role="alert".*no longer in the shop/);
+  assert.doesNotMatch(second.body, /role="status"/);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM engagement_receipts').get().n, 1);
+});

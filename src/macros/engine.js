@@ -1,6 +1,7 @@
 'use strict';
 const { randomInt } = require('node:crypto');
 const { fail } = require('../automation/safety');
+const { relative } = require('../engagement/display');
 const { scalar, validate } = require('./schema');
 const { atomic, get, cleanup } = require('./store');
 function execute(db, row, invocation, now = Date.now()) {
@@ -19,8 +20,9 @@ function execute(db, row, invocation, now = Date.now()) {
     const receipt = db.prepare('SELECT * FROM macro_runs WHERE guild=? AND interaction=?').get(row.guild, invocation.id);
     if (receipt) { if (receipt.user !== invocation.user.id || receipt.macro !== row.name) fail('This invocation belongs to another member or macro.'); return receipt.output; }
     const cooldown = db.prepare('SELECT next_ms FROM macro_cooldowns WHERE guild=? AND macro=? AND user=?').get(row.guild, row.name, invocation.user.id);
-    if (cooldown?.next_ms > now) fail('This macro is on cooldown. Try again shortly.');
-    if (db.prepare('SELECT count(*) AS n FROM macro_runs WHERE guild=?').get(row.guild).n >= 10000) fail('The server has reached its daily macro invocation limit.');
+    if (cooldown?.next_ms > now) fail(`This macro is on cooldown. Try again ${relative(cooldown.next_ms)}.`);
+    const runs = db.prepare('SELECT count(*) AS n, MIN(expires) AS earliest FROM macro_runs WHERE guild=?').get(row.guild);
+    if (runs.n >= 10000) fail(`The server has reached its daily macro invocation limit. The next slot opens ${relative(runs.earliest)}.`);
     if (db.prepare('SELECT count(*) AS n FROM macro_cooldowns WHERE guild=?').get(row.guild).n >= 5000) fail('The server has too many active macro cooldowns.');
     const changed = new Map(); let remaining = 250, output = '';
     const consume = () => { if (--remaining < 0) fail('Macro execution limit exceeded.'); };

@@ -1,7 +1,7 @@
 'use strict';
 const { fail } = require('../automation/safety');
+const { parseJSON, object, atField } = require('../automation/configuration');
 const keyPattern = /^[a-z][a-z0-9_]{0,31}$/;
-function object(value, keys, label) { if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k => !keys.includes(k))) fail(`Invalid ${label} fields.`); }
 function key(value) { if (typeof value !== 'string' || !keyPattern.test(value)) fail('Variable keys must use 1–32 lowercase letters, digits and underscores, starting with a letter.'); return value; }
 function scope(value) { if (!['rule', 'member'].includes(value)) fail('Variable scope must be rule or member.'); return value; }
 function scalar(value) {
@@ -31,33 +31,36 @@ function validate(spec) {
       return { [form]: value[form].map(v => expression(v, depth + 1)) };
     }
     const valid = form === 'math' ? ['add', 'sub', 'mul', 'div', 'min', 'max', 'round', 'abs'] : ['eq', 'neq', 'lt', 'lte', 'gt', 'gte', 'contains'];
-    if (!valid.includes(value[form]) || !Array.isArray(value.values)) fail('Unsupported math or comparison.');
+    if (!valid.includes(value[form])) fail(`Set \`${form}\` to one of ${valid.join(', ')}.`);
+    if (!Array.isArray(value.values)) fail(`Provide a \`values\` array for \`${form}\`.`);
     const length = value.values.length;
-    if (form === 'compare' ? length !== 2 : ['round', 'abs'].includes(value.math) ? length !== 1 : length < 2 || length > 10) fail('Wrong expression operand count.');
+    const unary = ['round', 'abs'].includes(value.math);
+    if (form === 'compare' ? length !== 2 : unary ? length !== 1 : length < 2 || length > 10)
+      fail(`For \`${value[form]}\`, include ${form === 'compare' ? 'two items' : unary ? 'one item' : '2–10 items'} in \`values\`.`);
     return { [form]: value[form], values: value.values.map(v => expression(v, depth + 1)) };
   }
   let stepCount = 0;
   function steps(values, depth = 0) {
     if (!Array.isArray(values) || values.length > 30 || depth > 4) fail('Use at most 30 steps and four conditional levels.');
-    return values.map(value => {
+    return values.map((value, index) => atField(`steps[${index}]`, () => {
       count(depth); if (++stepCount > 30) fail('Use at most 30 steps across all branches.');
       object(value, ['say', 'set', 'increment', 'if'], 'step');
-      if (Object.keys(value).length !== 1) fail('Use exactly one step action.');
+      if (Object.keys(value).length !== 1) fail('Use exactly one action per step. Choose `say`, `set`, `increment` or `if`.');
       if (Object.hasOwn(value, 'say')) return { say: expression(value.say) };
       if (value.if) { object(value.if, ['condition', 'then', 'else'], 'conditional'); return { if: { condition: expression(value.if.condition), then: steps(value.if.then, depth + 1), else: steps(value.if.else ?? [], depth + 1) } }; }
       for (const form of ['set', 'increment']) if (value[form]) {
         object(value[form], ['scope', 'key', form === 'set' ? 'value' : 'by'], 'variable update');
         const entry = value[form]; return { [form]: { scope: scope(entry.scope), key: key(entry.key), [form === 'set' ? 'value' : 'by']: expression(form === 'set' ? entry.value : Object.hasOwn(entry, 'by') ? entry.by : 1) } };
       }
-      fail('Unsupported macro step.');
-    });
+      fail('Use a JSON object for `set`, `increment` or `if`.');
+    }));
   }
   if (!Array.isArray(spec.steps) || !spec.steps.length) fail('Add at least one macro step.');
   const roles = spec.roles ?? [];
   if (!Array.isArray(roles) || roles.length > 10 || roles.some(id => typeof id !== 'string' || !/^\d{17,20}$/.test(id))) fail('Use at most 10 role IDs as strings.');
   const cooldownSeconds = spec.cooldownSeconds ?? 5;
-  if (!Number.isInteger(cooldownSeconds) || cooldownSeconds < 5 || cooldownSeconds > 3600) fail('Cooldown must be 5–3600 seconds.');
+  if (!Number.isInteger(cooldownSeconds) || cooldownSeconds < 5 || cooldownSeconds > 3600) fail('Set `cooldownSeconds` to a whole number from 5 to 3,600.');
   return { steps: steps(spec.steps), roles: [...new Set(roles)], cooldownSeconds };
 }
-function parse(text) { if (typeof text !== 'string' || text.length > 6000) fail('Macro JSON must fit within 6000 characters.'); let value; try { value = JSON.parse(text); } catch { fail('Enter valid macro JSON.'); } return validate(value); }
+function parse(text) { return validate(parseJSON(text, 'Macro')); }
 module.exports = { validate, parse, scalar };

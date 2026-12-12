@@ -1,5 +1,6 @@
 const { SlashCommandBuilder, MessageFlags } = require('discord.js');
 const { items } = require('./arcade/catalog');
+const { number, time } = require('./arcade/format');
 const economy = require('./engagement/store');
 const { fail } = require('./administration/common');
 const stackLimit = 1000000;
@@ -45,7 +46,11 @@ function takeItem(db, g, u, item, n) {
       'UPDATE arcade_inventory SET quantity=quantity-? WHERE guild_id=? AND user_id=? AND item_id=?',
     ).run(n, g, u, item);
 }
-function trade(db, g, u, id, sub, args, now) {
+const stack = (asset, n) => asset === 'coins' ? `${number(n)} coins` : `${number(n)} × ${items[asset]?.name ?? asset}`;
+const collectHint = asset => `Collect with \`/market collect asset:${asset}\`.`;
+const receipt = (content, description, color = 0x27886f) => ({ content, embeds: [{ color, description }] });
+
+function tradeReceipt(db, g, u, id, sub, args, now) {
   return economy.once(db, g, id, u, JSON.stringify(['market', sub, args]), now, () => {
     if (sub === 'sell') {
       const { item, quantity, price, kind, hours } = args;
@@ -78,7 +83,10 @@ function trade(db, g, u, id, sub, args, now) {
         price,
         now + hours * 3600000,
       );
-      return 'Listing ' + id + ' opened.';
+      const priceLabel = kind === 'sale' ? 'Fixed price' : 'Opening bid';
+      return receipt(`**Listing opened** · ${stack(item, quantity)} · \`${id}\``,
+        `${priceLabel} · **${number(price)} coins total** · Ends ${time(now + hours * 3600000)}\n` +
+        `Items held until settlement. Cancel ${kind === 'auction' ? 'before the first bid' : 'before purchase'} with \`/market cancel listing:${id}\`.`);
     }
     if (sub === 'collect') {
       const asset = args.asset;
@@ -119,20 +127,24 @@ function trade(db, g, u, id, sub, args, now) {
           u,
           asset,
         );
-      return 'Collected ' + n + ' ' + asset + '.';
+      return receipt(`**Collected** · ${stack(asset, n)}`, n < claim.quantity ?
+        `${stack(asset, claim.quantity - n)} still in \`/market claims\`. Make room and collect again.` :
+        asset === 'coins' ? 'Added to your server balance.' : 'Added to \`/arcade inventory\`.');
     }
     const row = listing(db, g, args.listing, now);
     if (sub === 'cancel') {
       if (row.seller !== u || row.buyer) fail('Only the seller can cancel a listing before its first bid.');
       finish(db, row, false);
-      return 'Cancelled. Use /market claims to collect the items.';
+      return receipt(`**Listing cancelled** · \`${row.id}\``,
+        `${stack(row.item, row.quantity)} returned to \`/market claims\`.\n${collectHint(row.item)}`, 0x65788c);
     }
     if (row.seller === u) fail('Choose another member’s listing.');
     if (sub === 'buy') {
       if (row.kind !== 'sale') fail('Use /market bid for an auction.');
       spend(db, g, u, row.price);
       finish(db, { ...row, buyer: u }, true);
-      return 'Purchased. Use /market claims to collect the items.';
+      return receipt(`**Purchased** · ${stack(row.item, row.quantity)} · −${number(row.price)} coins`,
+        `Listing \`${row.id}\` · Items ready in \`/market claims\`.\n${collectHint(row.item)}`);
     }
     const amount = args.amount;
     if (
@@ -146,8 +158,40 @@ function trade(db, g, u, id, sub, args, now) {
     spend(db, g, u, row.buyer === u ? amount - row.price : amount);
     if (row.buyer && row.buyer !== u) credit(db, g, row.buyer, 'coins', row.price);
     db.prepare('UPDATE market_listings SET buyer=?,price=? WHERE guild=? AND id=?').run(u, amount, g, row.id);
-    return 'Bid held. Outbid funds go to /market claims.';
+    const paid = row.buyer === u ? amount - row.price : amount;
+    return receipt(`**Bid held** · ${number(amount)} coins total · ${stack(row.item, row.quantity)}`,
+      `Listing \`${row.id}\` · Ends ${time(row.ends)} · ${number(paid)} coins debited now.\n` +
+      'Collect winnings or outbid funds from \`/market claims\`.', 0x4385db);
   });
+}
+// Keep the existing text API for callers and support receipts written before cards.
+function trade(...args) {
+  const result = tradeReceipt(...args);
+  return typeof result === 'string' ? result : result.content;
+}
+
+function browse(db, g, user, page, now) {
+  const count = db.prepare('SELECT COUNT(*) AS n FROM market_listings WHERE guild=? AND ends>?').get(g, now).n;
+  if (!count) return { content: '**Player market** · No active listings.\nUse an item ID from \`/arcade inventory\` with \`/market sell\`.' };
+  const pages = Math.ceil(count / 10);
+  if (page > pages) return { content: `No listings on this page. Last page · \`/market list page:${pages}\`` };
+  const rows = db.prepare('SELECT * FROM market_listings WHERE guild=? AND ends>? ORDER BY ends,id LIMIT 10 OFFSET ?')
+    .all(g, now, (page - 1) * 10);
+  const fields = rows.map(row => {
+    const own = row.seller === user, leading = row.buyer === user, auction = row.kind === 'auction';
+    const amount = row.price + (row.buyer ? 1 : 0);
+    const price = !auction ? 'Fixed price' : row.buyer ? 'High bid' : 'Opening bid';
+    const action = own ? row.buyer ? 'Bidding started · Cannot cancel' : '\`/market cancel\`' :
+      !auction ? '\`/market buy\`' : amount > economy.MAX ? 'Bid cap reached' : `\`/market bid\` · Minimum ${number(amount)}`;
+    return {
+      name: `${stack(row.item, row.quantity)} · ${price} ${number(row.price)} coins`,
+      value: `\`${row.id}\` · ${own ? 'Your listing · ' : ''}Ends ${time(row.ends)}\n${leading ? 'You lead · ' : ''}${action}`,
+    };
+  });
+  const next = page < pages ? ` · /market list page:${page + 1}` : '';
+  return { content: `**Player market** · ${number(count)} listings · ${number(economy.member(db, g, user).coins)} coins available`,
+    embeds: [{ color: 0x4385db, description: 'Prices cover the entire stack. Use the listing ID with the action shown.', fields,
+      footer: { text: `Page ${page}/${pages}${next}` } }] };
 }
 function tick(client, c, now) {
   const db = c.db,
@@ -218,34 +262,16 @@ async function execute(i, c) {
     u = i.user.id,
     sub = i.options.getSubcommand(),
     now = Date.now();
-  let content;
+  let payload;
   if (sub === 'claims') {
     const rows = db
       .prepare('SELECT asset,quantity FROM market_claims WHERE guild=? AND user=? ORDER BY asset')
       .all(g, u);
-    content = rows.map((r) => r.asset + ' · ' + r.quantity).join('\n') || 'No uncollected coins or items.';
+    payload = rows.length ? receipt('**Market claims** · Use \`/market collect\` with an asset ID.',
+      rows.map(r => `**${stack(r.asset, r.quantity)}** · \`${r.asset}\``).join('\n')) :
+      { content: 'No uncollected coins or items. Browse \`/market list\`.' };
   } else if (sub === 'list') {
-    const rows = db
-      .prepare('SELECT * FROM market_listings WHERE guild=? AND ends>? ORDER BY ends,id LIMIT 10 OFFSET ?')
-      .all(g, now, ((i.options.getInteger('page') || 1) - 1) * 10);
-    content =
-      rows
-        .map(
-          (r) =>
-            r.id +
-            ' · ' +
-            r.quantity +
-            ' ' +
-            r.item +
-            ' · ' +
-            r.price +
-            ' coins · ' +
-            r.kind +
-            ' · <t:' +
-            Math.floor(r.ends / 1000) +
-            ':R>',
-        )
-        .join('\n') || 'No listings on this page.';
+    payload = browse(db, g, u, i.options.getInteger('page') || 1, now);
   } else {
     const args =
       sub === 'sell'
@@ -263,12 +289,13 @@ async function execute(i, c) {
               ...(sub === 'bid' ? { amount: i.options.getInteger('amount', true) } : {}),
             };
     try {
-      content = trade(db, g, u, i.id, sub, args, now);
+      const result = tradeReceipt(db, g, u, i.id, sub, args, now);
+      payload = typeof result === 'string' ? { content: result } : result;
     } catch (e) {
       if (e instanceof economy.InputError) fail(e.message);
       throw e;
     }
   }
-  return i.reply({ content, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+  return i.reply({ ...payload, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
 }
 module.exports = { init, commands: [{ data, execute }], tick, trade };

@@ -25,7 +25,8 @@ async function staff(interaction, ctx, roles = false) {
   return actor;
 }
 async function reply(interaction, content) {
-  const payload = { ...(typeof content==='string'?{content}:content), allowedMentions: { parse: [] } };
+  const body = typeof content === 'string' ? { content } : content;
+  const payload = { ...body, allowedMentions: { parse: [] } };
   return interaction.deferred || interaction.replied ? interaction.editReply(payload) : interaction.reply({ ...payload, flags: MessageFlags.Ephemeral });
 }
 const textTypes = [ChannelType.GuildText, ChannelType.GuildAnnouncement];
@@ -40,10 +41,10 @@ function publicChannel(channel, guild, voice = false) {
 async function targetChannel(guild, id, { actor, privateOnly = false, publicOnly = false } = {}) {
   const channel = await guild.channels.fetch(id, { force: true });
   if (!channel || channel.guildId !== guild.id || !textTypes.includes(channel.type)) fail('Select a text channel in this server.');
-  if (actor && !channel.permissionsFor(actor)?.has([P.ViewChannel, P.ManageChannels])) fail('You need View Channel and Manage Channels there.');
-  if (!channel.permissionsFor(await me(guild))?.has([P.ViewChannel, P.SendMessages, P.EmbedLinks])) fail('The bot cannot post in that channel.');
-  if (privateOnly && channel.permissionsFor(guild.roles.everyone)?.has(P.ViewChannel)) fail('Select a private staff channel.');
-  if (publicOnly && !publicChannel(channel, guild)) fail('Select a public, non-NSFW text channel with no read-denying overwrites.');
+  if (actor && !channel.permissionsFor(actor)?.has([P.ViewChannel, P.ManageChannels])) fail('You need View Channel and Manage Channels in the selected channel.');
+  if (!channel.permissionsFor(await me(guild))?.has([P.ViewChannel, P.SendMessages, P.EmbedLinks])) fail('Zetacord needs View Channel, Send Messages and Embed Links in the selected channel.');
+  if (privateOnly && channel.permissionsFor(guild.roles.everyone)?.has(P.ViewChannel)) fail('Select a private staff channel where @everyone cannot view messages.');
+  if (publicOnly && !publicChannel(channel, guild)) fail('Choose a public text channel with no age restriction. Everyone needs View Channel and Read Message History.');
   return channel;
 }
 async function safeRole(guild, ctx, id, actor) {
@@ -82,15 +83,15 @@ async function mutableMember(guild, id) {
   const member = await guild.members.fetch({ user: id, force: true });
   const bot = await me(guild);
   if (!member || member.user.bot || member.id === guild.ownerId || bot.roles.highest.comparePositionTo(member.roles.highest) <= 0) {
-    fail('The bot cannot manage that member.');
+    fail('The bot cannot manage that member. Ask staff to check the role order.');
   }
   if (member.pending) fail('Complete membership screening before choosing roles.');
   return member;
 }
-function key(value) { if (!/^[a-z0-9][a-z0-9_-]{0,29}$/.test(value || '')) fail('Use a name of 1–30 lowercase letters, digits, underscores or hyphens.'); return value; }
+function key(value) { if (!/^[a-z0-9][a-z0-9_-]{0,29}$/.test(value || '')) fail('Start the menu name with a lowercase letter or digit. Use up to 30 lowercase letters, digits, underscores or hyphens.'); return value; }
 function roleIds(value) {
   const ids = [...new Set((value || '').trim().split(/[\s,]+/).filter(Boolean))];
-  if (ids.length > 10 || ids.some(id => !/^\d{17,20}$/.test(id))) fail('Use at most ten role IDs, separated by spaces.');
+  if (ids.length > 10 || ids.some(id => !/^\d{17,20}$/.test(id))) fail('Use up to ten numeric role IDs, separated by spaces or commas.');
   return ids;
 }
 function emojiKey(emoji) { return emoji?.id || emoji?.name || ''; }

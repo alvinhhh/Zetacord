@@ -137,8 +137,178 @@ test('library title searches and playback resolve without exposing library URLs'
   const context = { config: { integrations: { musicLibrary: library } } };
   assert.deepEqual(music.queryFor('opening theme', library), { query: library['Opening Theme'] });
   assert.deepEqual(music.queryFor('library:Opening Theme', library), { query: library['Opening Theme'] });
-  assert.deepEqual(music.queryFor('unlisted song', library), { query: 'unlisted song', source: 'scsearch' });
+  assert.deepEqual(music.queryFor('unlisted song', library), { query: 'unlisted song', source: 'ytsearch' });
   assert.equal(await music.operate({ guild: { id: 'g' } }, context, 'search', { query: 'opening' }), 'library:Opening Theme');
+});
+
+test('music supports YouTube, Spotify and Apple Music links, playlists, URIs, prefixes and source selection', async (t) => {
+  const db = database(t, music);
+  assert.deepEqual(music.queryFor('https://youtu.be/jNQXAC9IVRw'), { query: 'https://youtu.be/jNQXAC9IVRw' });
+  assert.deepEqual(music.queryFor('https://music.youtube.com/playlist?list=PL123'), {
+    query: 'https://music.youtube.com/playlist?list=PL123',
+  });
+  assert.deepEqual(music.queryFor('spotify:track:4cOdK2wGLETKBW3PvgPWqT'), {
+    query: 'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT',
+  });
+  assert.deepEqual(music.queryFor('https://play.spotify.com/album/4m2880jivSbbyEGAKfITCa'), {
+    query: 'https://open.spotify.com/album/4m2880jivSbbyEGAKfITCa',
+  });
+  assert.deepEqual(
+    music.queryFor('https://embed.music.apple.com/us/playlist/todays-hits/pl.f4d106fed2bd41149aaacabb233eb5eb'),
+    { query: 'https://music.apple.com/us/playlist/todays-hits/pl.f4d106fed2bd41149aaacabb233eb5eb' },
+  );
+  assert.deepEqual(music.queryFor('ytm:daft punk'), { query: 'daft punk', source: 'ytmsearch' });
+  assert.deepEqual(music.queryFor('spsearch:daft punk'), { query: 'daft punk', source: 'spsearch' });
+  assert.deepEqual(music.queryFor('am:daft punk'), { query: 'daft punk', source: 'amsearch' });
+  assert.deepEqual(music.queryFor('yt:classical piano'), { query: 'classical piano', source: 'ytsearch' });
+  assert.throws(() => music.queryFor('ytsearch:   '), /song title/);
+  assert.throws(() => music.queryFor('spotify:track:bad-id'), /supported music provider/);
+  assert.deepEqual(
+    music.parseSpotifyTarget('https://open.spotify.com/intl-de/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc'),
+    { type: 'playlist', id: '37i9dQZF1DXcBWIGoYBM5M' },
+  );
+  assert.deepEqual(
+    music.parseAppleMusicTarget('https://music.apple.com/us/playlist/todays-hits/pl.f4d106fed2bd41149aaacabb233eb5eb'),
+    { country: 'us', type: 'playlist', id: 'pl.f4d106fed2bd41149aaacabb233eb5eb', songId: null },
+  );
+  assert.deepEqual(
+    music.parseAppleMusicTarget('https://music.apple.com/us/album/get-lucky/617154241?i=617154366'),
+    { country: 'us', type: 'song', id: '617154241', songId: '617154366' },
+  );
+
+  const trackHtml = `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+    props: { pageProps: { state: { data: { entity: { type: 'track', name: 'Never Gonna Give You Up', artists: [{ name: 'Rick Astley' }] } } } } },
+  })}</script>`;
+  assert.deepEqual(music.parseSpotifyEmbed(trackHtml), {
+    name: 'Never Gonna Give You Up',
+    queries: ['Rick Astley - Never Gonna Give You Up'],
+  });
+
+  const albumHtml = `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+    props: { pageProps: { state: { data: { entity: { type: 'album', name: 'Random Access Memories', trackList: [
+      { title: 'Give Life Back to Music', subtitle: 'Daft\u00a0Punk' },
+      { title: 'Instant Crush', subtitle: 'Daft Punk,\u00a0Julian Casablancas' },
+    ] } } } } },
+  })}</script>`;
+  assert.deepEqual(music.parseSpotifyEmbed(albumHtml), {
+    name: 'Random Access Memories',
+    queries: [
+      'Daft Punk - Give Life Back to Music',
+      'Daft Punk, Julian Casablancas - Instant Crush',
+    ],
+  });
+
+  const applePlaylistHtml = `<title>\u200eRoad Trip - Playlist - Apple Music</title><script type="application/json" id="serialized-server-data">${JSON.stringify([
+    {
+      items: [
+        { title: 'One More Time', subtitleLinks: [{ title: 'Daft Punk' }], contentDescriptor: { kind: 'song', identifiers: { storeAdamID: '101' } } },
+        { title: 'Digital Love', subtitleLinks: [{ title: 'Daft Punk' }], contentDescriptor: { kind: 'song', identifiers: { storeAdamID: '102' } } },
+      ],
+    },
+  ])}</script>`;
+  assert.deepEqual(
+    music.parseAppleMusicPage(applePlaylistHtml, { type: 'playlist', id: 'pl.123', songId: null }),
+    { name: 'Road Trip', queries: ['Daft Punk - One More Time', 'Daft Punk - Digital Love'] },
+  );
+  assert.deepEqual(
+    music.parseAppleMusicPage(applePlaylistHtml, { type: 'song', id: '617154241', songId: '102' }),
+    { name: 'Digital Love', queries: ['Daft Punk - Digital Love'] },
+  );
+
+  const seenQueries = [];
+  const voice = {
+    type: ChannelType.GuildVoice,
+    id: 'v',
+    permissionsFor: () => ({ has: () => true }),
+    members: new Collection(),
+  };
+  const caller = {
+    guild: { id: 'g', members: { me: {} } },
+    channel: { id: 'c' },
+    member: {
+      id: 'a',
+      user: { username: 'A' },
+      voice: { channel: voice },
+      roles: { cache: new Map() },
+      permissions: { has: () => false },
+    },
+  };
+  const queued = [];
+  const p = {
+    voiceChannelId: 'v',
+    connected: true,
+    queue: { tracks: queued, add: async (rows) => queued.push(...rows) },
+    search: async (q) => {
+      seenQueries.push(q);
+      if (q.query.startsWith('https://open.spotify.com/') || q.query.startsWith('https://music.apple.com/')) {
+        return { loadType: 'error', tracks: [] };
+      }
+      if (q.source === 'spsearch' || q.source === 'amsearch') {
+        return { loadType: 'error', tracks: [] };
+      }
+      return { loadType: 'search', tracks: [{ info: { title: q.query, uri: 'https://youtube.com/watch?v=fixture' } }] };
+    },
+    play: async () => {},
+  };
+  const node = { search: p.search };
+  const musicManager = { nodeManager: { leastUsedNodes: () => [node] }, getPlayer: () => p };
+  const fetchMock = async (url) => {
+    const body = url.includes('music.apple.com')
+      ? applePlaylistHtml
+      : url.includes('/album/')
+        ? albumHtml
+        : trackHtml;
+    return {
+      ok: true,
+      url,
+      headers: { get: () => String(body.length) },
+      text: async () => body,
+    };
+  };
+  const ctx = {
+    db,
+    config: { ...config, integrations: { musicLibrary: { 'Opening Theme': 'http://library:8080/opening.ogg' } } },
+    musicManager,
+    fetch: fetchMock,
+  };
+
+  const ytm = await music.operate(caller, ctx, 'search', { query: 'Opening', source: 'ytmsearch' });
+  assert.match(ytm, /Opening/);
+  assert.deepEqual(seenQueries.at(-1), { query: 'Opening', source: 'ytmsearch' });
+
+  const played = await music.operate(caller, ctx, 'play', { query: 'spotify:track:4cOdK2wGLETKBW3PvgPWqT' });
+  assert.match(played, /Rick Astley - Never Gonna Give You Up/);
+
+  const albumPlay = await music.operate(caller, ctx, 'play', { query: 'https://open.spotify.com/album/4m2880jivSbbyEGAKfITCa' });
+  assert.equal(albumPlay, 'Queued 2 tracks from **Random Access Memories**.');
+  assert.equal(queued.length, 3);
+
+  const applePlay = await music.operate(caller, ctx, 'play', {
+    query: 'https://music.apple.com/us/playlist/road-trip/pl.123456',
+  });
+  assert.equal(applePlay, 'Queued 2 tracks from **Road Trip**.');
+  assert.equal(queued.length, 5);
+
+  const applePreview = await music.operate(caller, ctx, 'search', {
+    query: 'https://music.apple.com/us/playlist/road-trip/pl.123456',
+  });
+  assert.match(applePreview, /Playlist · \*\*Road Trip\*\* \(2 tracks\)/);
+
+  queued.length = 499;
+  const partialPlay = await music.operate(caller, ctx, 'play', {
+    query: 'https://music.apple.com/us/playlist/road-trip/pl.123456',
+  });
+  assert.equal(partialPlay, 'Queued 1 of 2 tracks from **Road Trip** (queue limit: 500).');
+  assert.equal(queued.length, 500);
+
+  await assert.rejects(
+    music.operate(caller, ctx, 'search', { query: 'daft punk', source: 'spsearch' }),
+    /SPOTIFY_CLIENT_ID/,
+  );
+  await assert.rejects(
+    music.operate(caller, ctx, 'search', { query: 'daft punk', source: 'amsearch' }),
+    /Apple Music search/,
+  );
 });
 
 test('lyrics use private library notes or the current player in the listener’s voice channel', async () => {

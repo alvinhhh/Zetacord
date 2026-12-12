@@ -63,7 +63,10 @@ test('timedpost calendar adds no command root, validates schema ordering, saves 
   for (const sub of command.options) { let optional = false; for (const option of sub.options ?? []) { if (!option.required) optional = true; else assert.equal(optional, false); } }
   Object.assign(f.values, { name: 'office', time: '09:00', timezone: 'America/Los_Angeles', weekdays: 'mon,tue,wed,thu,fri', text: 'Office hours in {server}' });
   await f.command(); const row = store(f.db).get(ids.guild, 'timedpost', 'office'); assert.equal(row.interval_ms, 0); assert.deepEqual(row.data.calendar.weekdays, [1, 2, 3, 4, 5]); assert.ok(row.next_ms > Date.now()); assert.equal(sent(f).length, 0);
+  const stamp = Math.ceil(row.next_ms / 1000);
+  assert.ok(f.events.at(-1)[1].content.includes(`<t:${stamp}:F> (<t:${stamp}:R>)`));
   f.values.sub = 'list'; await f.command(); assert.match(f.events.at(-1)[1].content, /09:00 America\/Los_Angeles/); assert.match(f.events.at(-1)[1].content, /next/);
+  assert.ok(f.events.at(-1)[1].content.includes(`<t:${stamp}:F> (<t:${stamp}:R>)`));
 });
 test('calendar configuration and delivery use the same fresh guild/channel/bot permission checks', async t => {
   const f = fixture(t); Object.assign(f.values, { name: 'office', time: '09:00', timezone: 'UTC', text: 'Office hours' });

@@ -158,7 +158,40 @@ test('rule and voice commands check permissions, reject ambiguous targets and ex
   const excluded = interaction('exclude', { enabled: true, role: { id: 'r' } }); await execute(excluded); await execute(excluded);
   assert.equal(store.xpRules(db, 'g').length, 1);
   assert.match((await execute(interaction('multiplier', { factor: 2, channel: { id: 'c' } }))).content, /×2/);
+  await execute(interaction('multiplier', { factor: 1.25, role: { id: 'r' } }));
   assert.match((await execute(interaction('voice', { enabled: true, amount: 20 }))).content, /20 XP per eligible minute/);
   assert.equal(store.voiceSettings(db, 'g').enabled, 1);
-  assert.match((await execute(interaction('rules'))).content, /excluded/);
+  const rules = await execute(interaction('rules'));
+  assert.match(rules.embeds[0].fields.at(-1).value, /<@&r> · excluded · ×1.25 XP saved/);
+  assert.match(rules.embeds[0].fields.at(-1).value, /<#c> · ×2 XP/);
+  assert.match(rules.embeds[0].fields[1].value, /20 per minute.*enrolled member/);
+  assert.deepEqual(rules.allowedMentions, { parse: [] });
+});
+
+test('rank reports level-relative progress and the final cap, with personal cooldowns only for the caller', async () => {
+  const check = async values => JSON.stringify((await execute(interaction('rank', values))).embeds);
+  assert.match(await check(), /\/xp enroll/);
+  assert.doesNotMatch(await check({ member: { id: 'alice' } }), /\/xp enroll/);
+  enrolled('staff');
+  store.adjustXP(db, 'g', 'staff', 1240);
+  store.earnXP(db, 'g', 'staff', Date.now());
+  assert.match(await check(), /1,250.*350 XP to level 4.*50% complete.*1,600 XP.*<t:\d+:R>/);
+  enrolled('alice');
+  store.earnXP(db, 'g', 'alice', Date.now());
+  assert.doesNotMatch(await check({ member: { id: 'alice' } }), /<t:/);
+  store.adjustXP(db, 'g', 'staff', store.MAX - 1250);
+  assert.match(await check(), /1,000,000,000.*cap reached/);
+  assert.doesNotMatch(await check(), /3,163|cooldown/);
+  assert.equal(store.progress(store.rank(db, 'g', 'staff')).fraction, 1);
+});
+
+test('XP enrollment and empty rules explain disabled earning without changing opt-in', async () => {
+  const rules = await execute(interaction('rules'));
+  assert.match(rules.embeds[0].description, /xp enroll/);
+  assert.match(rules.embeds[0].fields.at(-1).value, /xp exclude.*xp multiplier/);
+  assert.equal(store.member(db, 'g', 'staff').opted_in, 0);
+  const joined = await execute(interaction('enroll'));
+  assert.deepEqual(joined.embeds[0].fields.map(f => f.value), ['Off', 'Off']);
+  assert.match((await execute(interaction('rules', { page: 9 }))).embeds[0].fields.at(-1).value, /Page 9 is empty/);
+  assert.match((await execute(interaction('rank'))).embeds[0].fields.at(-1).value, /are off/);
 });

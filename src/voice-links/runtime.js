@@ -8,7 +8,10 @@ async function textChannel(guild, id, actor = null, restoring = false) {
   if (!channel) throw Object.assign(new Error('Channel unavailable'), { code: 10003 });
   if (channel.guildId !== guild.id || ![ChannelType.GuildText, ChannelType.GuildAnnouncement].includes(channel.type)) fail('The linked text channel is unavailable.');
   const me = await bot(guild);
-  if (!channel.permissionsFor(me)?.has(restoring ? [P.ViewChannel, P.ManageRoles] : [P.ViewChannel, P.ReadMessageHistory, P.ManageChannels, P.ManageRoles])) fail('The bot lacks permissions to manage linked text-channel access.');
+  if (!channel.permissionsFor(me)?.has(restoring ? [P.ViewChannel, P.ManageRoles] : [P.ViewChannel, P.ReadMessageHistory, P.ManageChannels, P.ManageRoles])) {
+    fail(restoring ? 'The bot needs View Channel and Manage Roles permissions to restore access.'
+      : 'The bot needs View Channel, Read Message History, Manage Channels and Manage Roles permissions in the text channel.');
+  }
   if (actor && !channel.permissionsFor(actor)?.has([P.ViewChannel, P.ManageChannels, P.ManageRoles])) fail('The configuring member needs View Channel, Manage Channels and Manage Roles in the linked text channel.');
   return channel;
 }
@@ -16,14 +19,14 @@ async function manageDestination(guild, id, actor) {
   let channel;
   try { channel = await guild.channels.fetch(id, { force: true }); } catch (error) { if (error.code === 10003) return; throw error; }
   if (!channel) return;
-  if (channel.guildId !== guild.id || !channel.permissionsFor(actor)?.has([P.ViewChannel, P.ManageChannels, P.ManageRoles])) fail('The configuring member cannot manage the linked text channel.');
+  if (channel.guildId !== guild.id || !channel.permissionsFor(actor)?.has([P.ViewChannel, P.ManageChannels, P.ManageRoles])) fail('The configuring member needs View Channel, Manage Channels and Manage Roles to remove this link.');
 }
 async function authorize(guild, link) {
   const actor = await operator(guild, link.actor_id, P.ManageChannels);
   if (actor.user.bot) fail('Bots cannot configure voice links.');
   const voice = await guild.channels.fetch(link.voice_id, { force: true });
   if (!voice || voice.guildId !== guild.id || ![ChannelType.GuildVoice, ChannelType.GuildStageVoice].includes(voice.type)) fail('The linked voice channel is unavailable.');
-  if (!voice.permissionsFor(actor)?.has([P.ViewChannel, P.ManageChannels]) || !voice.permissionsFor(await bot(guild))?.has(P.ViewChannel)) fail('The configuring member and bot must be able to access the voice channel.');
+  if (!voice.permissionsFor(actor)?.has([P.ViewChannel, P.ManageChannels]) || !voice.permissionsFor(await bot(guild))?.has(P.ViewChannel)) fail('The configuring member needs View Channel and Manage Channels in the voice channel. Zetacord needs View Channel there.');
   const text = await textChannel(guild, link.text_id, actor);
   if (!text.permissionOverwrites.cache.get(guild.id)?.deny.has(P.ViewChannel)) fail('The linked text channel must explicitly deny View Channel to @everyone.');
   return { actor, voice, text };
@@ -86,12 +89,15 @@ async function pass(guild, context) {
   for (const link of db.links(guild.id).filter(row => !row.enabled)) {
     if (!db.access(guild.id).some(row => row.voice_id === link.voice_id)) context.db.prepare('DELETE FROM voice_text_links WHERE guild_id=? AND voice_id=? AND enabled=0').run(guild.id, link.voice_id);
   }
-  // Restoration has priority over all new grants, including moves between linked channels.
-  if (db.access(guild.id).some(row => row.state === 'restore' || !authorized.has(row.voice_id) || !connected(guild, row.user_id, row.voice_id))) return;
+  // Restoration has priority for any user or text channel with pending restores, without freezing unrelated links.
+  const unresolved = db.access(guild.id).filter(row => row.state === 'restore' || !authorized.has(row.voice_id) || !connected(guild, row.user_id, row.voice_id));
+  const blockedUsers = new Set(unresolved.map(row => row.user_id));
+  const blockedTexts = new Set(unresolved.map(row => row.text_id));
   const candidates = [];
   for (const link of authorized.values()) {
+    if (blockedTexts.has(link.text_id)) continue;
     for (const [userId, voice] of guild.voiceStates.cache) {
-      if (voice.channelId !== link.voice_id) continue;
+      if (voice.channelId !== link.voice_id || blockedUsers.has(userId)) continue;
       if (db.entry(guild.id, link.text_id, userId)?.state === 'active') continue;
       candidates.push([link, userId]);
     }

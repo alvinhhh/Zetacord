@@ -1,5 +1,11 @@
 const { SlashCommandBuilder, PermissionFlagsBits: P, ChannelType, MessageFlags } = require('discord.js');
 const { fail, channel } = require('./administration/common');
+const { number, relative, when, panel } = require('./engagement/display');
+const DAY = 86400000;
+const birthdayDate = new Intl.DateTimeFormat('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' });
+const card = (context, title, description, fields) => ({
+  ...panel(context, title, description, fields), flags: MessageFlags.Ephemeral,
+});
 
 function init(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS birthdays (
@@ -75,35 +81,39 @@ async function birthdays(i, c) {
     db.prepare(
       'INSERT INTO birthday_channels VALUES(?,?) ON CONFLICT(guild) DO UPDATE SET channel=excluded.channel',
     ).run(g, dest.id);
-    return i.editReply('Birthday announcements enabled in <#' + dest.id + '>.');
+    return i.editReply({ content: `Birthday announcements enabled in <#${dest.id}>. Dates follow UTC.`, allowedMentions: { parse: [] } });
   }
   if (sub === 'remove') {
-    db.prepare('DELETE FROM birthdays WHERE guild=? AND user=?').run(g, user);
-    return i.reply(quiet('Birthday removed.'));
+    const removed = db.prepare('DELETE FROM birthdays WHERE guild=? AND user=?').run(g, user);
+    return i.reply(quiet(removed.changes ? 'Birthday removed from the list and announcements.' : 'You have no birthday saved in this server.'));
   }
+  const today = Math.floor(Date.now() / DAY) * DAY;
   if (sub === 'set') {
     const m = i.options.getInteger('month', true),
       d = i.options.getInteger('day', true),
       sample = new Date(Date.UTC(2000, m - 1, d));
-    if (d < 1 || sample.getUTCMonth() !== m - 1) fail('Enter a valid month and day.');
+    if (d < 1 || sample.getUTCMonth() !== m - 1)
+      fail(`Choose a valid day for month ${m}. The last day is ${new Date(Date.UTC(2000, m, 0)).getUTCDate()}.`);
     db.prepare(
       'INSERT INTO birthdays VALUES(?,?,?,?,NULL) ON CONFLICT(guild,user) DO UPDATE SET month=excluded.month,day=excluded.day',
     ).run(g, user, m, d);
-    return i.reply(quiet('Birthday saved. Use /birthday remove to withdraw.'));
+    const next = nextBirthday(m, d, today);
+    const enabled = db.prepare('SELECT 1 FROM birthday_channels WHERE guild=?').get(g);
+    return i.reply(card(c, 'Birthday saved', `**${birthdayDate.format(next)}** · ${next === today ? 'Today (UTC)' : relative(next)}\n` +
+      'Visible in `/birthday upcoming`. ' + (enabled ? 'Announcements follow UTC dates.' : 'Server announcements are off.') +
+      '\nUse `/birthday remove` to withdraw.'));
   }
-  const today = Math.floor(Date.now() / 86400000) * 86400000;
   const rows = db
     .prepare('SELECT user,month,day FROM birthdays WHERE guild=?')
     .all(g)
     .map((r) => ({ ...r, date: nextBirthday(r.month, r.day, today) }))
-    .sort((a, b) => a.date - b.date)
+    .sort((a, b) => a.date - b.date || a.user.localeCompare(b.user))
     .slice(0, 10);
-  return i.reply(
-    quiet(
-      rows.map((r) => '<@' + r.user + '> · <t:' + r.date / 1000 + ':D>').join('\n') ||
-        'No upcoming birthdays.',
-    ),
-  );
+  // A localized timestamp at midnight UTC would show the previous calendar
+  // date for members west of UTC. Keep the chosen month and day literal.
+  return i.reply(card(c, 'Upcoming birthdays · UTC', rows.map(r =>
+    `**${birthdayDate.format(r.date)}** · <@${r.user}> · ${r.date === today ? 'Today' : relative(r.date)}`).join('\n') ||
+    'No birthdays shared yet. Opt in with `/birthday set`.'));
 }
 async function rep(i, c) {
   const action = i.options.getSubcommand(),
@@ -115,26 +125,37 @@ async function rep(i, c) {
         'SELECT receiver,COUNT(*) AS n FROM reputation WHERE guild=? GROUP BY receiver ORDER BY n DESC,receiver LIMIT 10',
       )
       .all(g);
-    return i.reply(
-      quiet(
-        rows.map((r, k) => k + 1 + '. <@' + r.receiver + '> · ' + r.n).join('\n') ||
-          'No reputation points yet.',
-      ),
-    );
+    return i.reply(card(c, 'Reputation leaderboard', rows.map((r, k) =>
+      `**#${k + 1}**  <@${r.receiver}> · **${number(r.n)}** ${r.n === 1 ? 'point' : 'points'}`).join('\n') ||
+      'No reputation points yet. Give a member a point with `/reputation give`.'));
   }
   const member = i.options.getUser('member') ? i.options.getMember('member') : i.member;
-  if (!member || member.user.bot) fail('Choose a member of this server.');
+  if (!member || member.user.bot) fail('Choose a member of this server. Bots cannot receive reputation.');
+  const day = Math.floor(Date.now() / DAY);
+  const reset = (day + 1) * DAY;
   if (action === 'give') {
-    if (i.user.id === member.id) fail('Choose another member.');
+    if (i.user.id === member.id) fail('Choose another member to receive the point.');
     const added = db
       .prepare('INSERT OR IGNORE INTO reputation VALUES(?,?,?,?)')
-      .run(g, i.user.id, member.id, Math.floor(Date.now() / 86400000));
-    if (!added.changes) fail('You have already given reputation today.');
+      .run(g, i.user.id, member.id, day);
+    if (!added.changes) fail(`You have already given reputation today. The next point is available ${when(reset)}.`);
   }
   const row = db
     .prepare('SELECT COUNT(*) AS n FROM reputation WHERE guild=? AND receiver=?')
     .get(g, member.id);
-  return i.reply(quiet('<@' + member.id + '> · ' + row.n + ' reputation'));
+  const rank = row.n && db.prepare(`SELECT COUNT(*) + 1 AS position FROM (
+    SELECT receiver FROM reputation WHERE guild=? GROUP BY receiver
+    HAVING COUNT(*) > ? OR (COUNT(*) = ? AND receiver < ?))`).get(g, row.n, row.n, member.id).position;
+  const given = db.prepare('SELECT 1 FROM reputation WHERE guild=? AND giver=? AND day=?').get(g, i.user.id, day);
+  const profile = card(c, action === 'give' ? 'Reputation given' : 'Reputation',
+    action === 'give' ? `<@${member.id}> received **1 point**.` : `<@${member.id}>`, [
+      { name: 'Points', value: number(row.n), inline: true },
+      { name: 'Server rank', value: rank ? `#${number(rank)}` : 'Unranked', inline: true },
+      { name: 'Your next point to give', value: given ? relative(reset) : 'Ready · `/reputation give`' },
+    ]);
+  const avatar = member.displayAvatarURL?.({ size: 128 });
+  if (avatar) profile.embeds[0].thumbnail = { url: avatar };
+  return i.reply(profile);
 }
 function memberRemove(member, c) {
   c.db.prepare('DELETE FROM birthdays WHERE guild=? AND user=?').run(member.guild.id, member.id);

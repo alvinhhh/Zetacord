@@ -161,6 +161,14 @@ test('duration parsing accepts precise units and rejects overflow, junk and time
     assert.throws(() => parseDuration(value));
   }
   assert.throws(() => parseDuration('29d', MAX_TIMEOUT));
+  assert.equal(parseDuration('1H 30m'), 5400000);
+  assert.equal(parseDuration('1.001s'), 1001);
+  assert.equal(parseDuration('1h0.001s'), 3600001);
+  assert.equal(parseDuration('1d2h3m4.5s'), 93784500);
+  assert.equal(parseDuration('4w', MAX_TIMEOUT), MAX_TIMEOUT);
+  for (const input of ['10m 1h', '2m2m', '1.5h 1m', '1h +2s', '4w 1s', '2m junk', '1.0000000000000001s', '']) {
+    assert.throws(() => parseDuration(input, MAX_TIMEOUT), /1s to 28d.*1h 30m/);
+  }
 });
 
 test('target validation rejects self, owner, bot, equal roles and foreign guild members', () => {
@@ -263,6 +271,7 @@ test('warn requires a successful record and optional logging failures are explic
   f.store.append = async () => { throw new Error('mongodb://private'); };
   await f.run('warn');
   assert.doesNotMatch(f.interaction.output.content, /Warning recorded|mongodb/);
+  assert.match(f.interaction.output.content, /Check \/history before retrying/);
 });
 
 test('a missing database blocks actions before Discord mutation', async () => {
@@ -479,6 +488,89 @@ test('history reads legacy records, bounds embeds and paginates beyond 25 cases'
   assert.equal(embed.fields.length, 5);
   assert.match(embed.footer.text, /6 of 7/);
   assert.ok(embed.fields.every(field => field.value.length <= 1000));
+  assert.match(embed.fields[0].value, /12\/01\/2020/);
+  assert.doesNotMatch(embed.fields[0].value, /<t:/);
+  assert.match(embed.footer.text, /Next .*page:7/);
+  f.options.page = 8;
+  await f.run('history');
+  assert.match(f.interaction.output.content, /page 7 for the last page/);
+});
+
+test('the outbox, staff log, private receipt and history use the same case, even after retry', async () => {
+  const f = fixture({ channel: { logs: CHANNEL } });
+  const everyone = role(GUILD, 0, f.guild);
+  f.guild.roles.fetch = async () => new Map([[GUILD, everyone]]);
+  f.target.user.tag = f.target.user.username = '**target** <@123>\n# fake';
+  f.actor.user.tag = '[mod](https://example.com)';
+  f.options.reason = '**reason**\n> fake\n@everyone <t:123:f> ```';
+  const append = f.store.append;
+  f.store.append = async () => { throw new Error('private'); };
+  await f.run('kick');
+  const id = f.context.db.prepare('SELECT id FROM moderation_case_outbox').get().id;
+  assert.ok(f.interaction.output.content.includes(id));
+  assert.match(f.interaction.output.content, /saved locally/);
+  const payload = f.calls.find(([event]) => event === 'log')[1];
+  assert.deepEqual(payload.allowedMentions, { parse: [] });
+  const log = payload.embeds[0].toJSON();
+  assert.equal(log.title, `Kick · Case ${id}`);
+  assert.match(log.fields.find(field => field.name === 'Recorded').value, /<t:\d+:f> \(<t:\d+:R>\)/);
+  f.store.append = append;
+  await require('../src/moderation').tick(f.client, f.context, Date.now() + 86400000);
+  assert.equal(f.store.records[0].reason, f.options.reason);
+  await f.run('history');
+  const history = f.interaction.output.embeds[0].toJSON();
+  assert.equal(history.fields[0].name, log.title);
+  assert.match(history.fields[0].value, /<t:\d+:f> \(<t:\d+:R>\)/);
+  assert.match(history.footer.text, /1 record$/);
+  for (const card of [log, history]) {
+    const rendered = [card.description, ...card.fields.map(field => field.value)].join('\n');
+    assert.doesNotMatch(rendered, /\*\*target|\*\*reason|\[mod\]\(|<@123>|@everyone|<t:123:f>|```|\n> fake/);
+    assert.ok(rendered.includes('\\*\\*reason\\*\\*'));
+  }
+});
+
+test('warnings and mutes give usable case IDs, precise times and explicit delivery status', async () => {
+  const f = fixture();
+  await f.run('warn');
+  assert.match(f.interaction.output.content, /No DM sent\.[\s\S]*Case `[a-f\d]{24}`/);
+  assert.ok(f.interaction.output.content.includes(f.store.records[0]._id));
+  f.options.duration = '1h30m';
+  await f.run('mute');
+  const expiry = Math.floor(f.target.communicationDisabledUntilTimestamp / 1000);
+  assert.ok(f.interaction.output.content.includes(`<t:${expiry}:f> (<t:${expiry}:R>)`));
+  assert.match(f.interaction.output.content, /1h 30m.*Discord timeout/);
+  const log = require('../src/moderation/service').logEmbed(f.store.records[1]).toJSON();
+  assert.equal(log.fields.find(field => field.name === 'Duration').value, '1h 30m');
+  await f.run('history');
+  assert.match(f.interaction.output.embeds[0].toJSON().fields[0].value, /1h 30m/);
+});
+
+test('previews and ban details keep the selected ID visible and untrusted text literal', async () => {
+  const f = fixture();
+  f.options.preview = true;
+  f.target.user.tag = '||fake||\n@everyone';
+  f.options.reason = '[mask](https://example.com)\n# heading';
+  f.guild.bans.fetch = async () => ({ user: f.target.user, reason: f.options.reason });
+  for (const name of ['softban', 'baninfo']) {
+    await f.run(name);
+    const { content, allowedMentions } = f.interaction.output;
+    assert.ok(content.includes(TARGET));
+    assert.doesNotMatch(content, /\|\|fake|@everyone|\[mask\]\(|\n# /);
+    assert.deepEqual(allowedMentions, { parse: [] });
+    if (name === 'softban') assert.match(content, /No changes made[\s\S]*24 hours[\s\S]*without preview/);
+  }
+  assert.equal(f.store.records.length, 0);
+});
+
+test('permission failures identify the required permission without bypassing hierarchy', async () => {
+  const f = fixture();
+  f.bot.permissions = new PermissionsBitField();
+  await f.run('ban');
+  assert.match(f.interaction.output.content, /bot needs Ban Members/);
+  f.bot.permissions.add(P.ViewChannel);
+  await f.run('purge');
+  assert.match(f.interaction.output.content, /Manage Messages.*overrides/);
+  assert.equal(f.store.records.length, 0);
 });
 
 test('clearhistory needs confirmation, scopes to guild and retains active punishments', async () => {
@@ -623,6 +715,7 @@ test('a configured mute role cannot grant moderation privileges through a role o
     else f.mutedRole.permissions = new PermissionsBitField(P.Administrator);
     await f.run('mute');
     assert.match(f.interaction.output.content, /moderation|administrative/i);
+    assert.match(f.interaction.output.content, channelOverride ? /Manage Messages override/ : /Remove Administrator/);
     assert.equal(f.store.mutes.size, 0);
     assert.equal(f.calls.some(([name]) => name === 'role-add'), false);
   }

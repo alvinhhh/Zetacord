@@ -99,11 +99,34 @@ async function inviteCreate(invite, ctx) {
     if (live(ctx).has(invite.guild.id)) ctx.db.prepare('INSERT OR IGNORE INTO sm_invites VALUES(?,?,?,?)').run(invite.guild.id, invite.code, invite.uses, invite.inviter?.id || null);
   });
 }
+const reasons = {
+  concurrent_joins: 'Several members joined at once.',
+  deleted_or_expired_invite: 'An invite disappeared or expired.',
+  counter_reset: 'An invite counter reset.',
+  multiple_or_unobserved_uses: 'Invite uses changed without a unique match.',
+  no_observed_increment: 'No invite counter increased.',
+  baseline_unavailable: 'No earlier count was available to compare.',
+  snapshot_unavailable: 'Invite counts were unavailable.',
+};
+function attribution(row) {
+  if (row.status === 'attributed') {
+    const inviter = row.inviter ? ` · Inviter <@${row.inviter}>` : ' · Inviter unknown';
+    return `**Likely match**${inviter} · One invite gained a use.`;
+  }
+  if (row.status === 'vanity') return '**Server invite** · The custom invite gained a use.';
+  const status = row.status === 'ambiguous' ? 'Ambiguous' : 'Unknown';
+  return `**${status}** · ${Object.hasOwn(reasons, row.reason) ? reasons[row.reason] : 'No reliable invite match.'}`;
+}
 async function report(interaction, ctx) {
   await C.staff(interaction, ctx);
   const member = interaction.options.getUser('member', true);
   const rows = ctx.db.prepare('SELECT * FROM sm_invite_results WHERE guild=? AND member=? ORDER BY joined DESC LIMIT 5').all(interaction.guild.id, member.id);
-  return rows.length ? rows.map(row => `<t:${Math.floor(row.joined / 1000)}:f>: ${row.status}${row.inviter ? `; inviter ${row.inviter}` : ''}; ${row.reason}`).join('\n') : 'No recorded joins for that member.';
+  if (!rows.length) return 'No recorded joins for that member. Check again after their next join. Records are kept for 30 days.';
+  const lines = rows.map(row => {
+    const joined = Math.floor(row.joined / 1000);
+    return `<t:${joined}:f> · <t:${joined}:R>\n${attribution(row)}`;
+  });
+  return `**Recent joins · <@${member.id}>**\n${lines.join('\n\n')}`;
 }
 
-module.exports = { ready, memberAdd, inviteCreate, report, suspend };
+module.exports = { ready, memberAdd, inviteCreate, report, suspend, attribution };

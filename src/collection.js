@@ -11,6 +11,7 @@ const {
 const { fail } = require('./administration/common');
 const builtin = require('./collection/cards.json');
 const custom = require('./collection/custom');
+const { number, time, bar, publicCard } = require('./arcade/format');
 function init(db) {
   custom.init(db);
   db.exec(`CREATE TABLE IF NOT EXISTS cards (guild TEXT,id TEXT,name TEXT,series TEXT,pool TEXT,PRIMARY KEY(guild,id));
@@ -169,21 +170,27 @@ function roll(i, c, now) {
     .get(...args, randomInt(count));
   db.prepare('UPDATE card_players SET rolls=?,reset=? WHERE guild=? AND user=?').run(rolls + 1, reset, g, u);
   const owned = owner(db, g, picked.id);
+  const remaining = limit - rolls - 1;
+  // Each eligible card is equally likely. Color reflects the size of this filtered draw.
+  const color = count >= 100 ? 0xd69a24 : count >= 30 ? 0x9a62db : count >= 10 ? 0x4385db : 0x228574;
   const embed = new EmbedBuilder()
-    .setColor(c.config.client.color)
-    .setTitle(picked.name)
-    .setDescription(picked.series)
-    .addFields({ name: 'Collection', value: owned ? `<@${owned}>` : 'Available to claim' })
-    .setFooter({ text: `${picked.id} · ${limit - 1 - rolls} rolls left` });
+    .setColor(color)
+    .setAuthor({ name: `${custom.pools[picked.pool]} · 1 in ${number(count)} chance this roll` })
+    .setTitle(custom.safe(picked.name))
+    .setDescription(`${custom.safe(picked.series)} · \`${picked.id}\``)
+    .addFields(
+      { name: 'Collection', value: owned ? `Owned by <@${owned}>` : `**Available to claim** · Ends ${time(now + 120000)}` },
+      { name: 'Rolls', value: `<@${u}> · ${remaining}/${limit} left · Resets ${time(reset)}` },
+    );
   if (owned === u) {
     custom.duplicate(db, g, u, picked.id);
-    embed.addFields({ name: 'Duplicate', value: 'You earned one character key and one gem.' });
+    embed.addFields({ name: 'Duplicate', value: '+1 character key · +1 gem' });
   }
-  if (owned) return { embeds: [embed], artworkCard: picked.id };
+  const result = { embeds: [embed], artworkCard: picked.id, allowedMentions: { parse: [] } };
+  if (owned) return result;
   offer(db, i, 'claim', picked.id, null, null, now + 120000);
   return {
-    embeds: [embed],
-    artworkCard: picked.id,
+    ...result,
     components: [new ActionRowBuilder().addComponents(button('collect:claim:' + i.id, 'Claim'))],
   };
 }
@@ -221,19 +228,9 @@ function respond(i, c) {
         "SELECT * FROM cards WHERE guild IN ('',?) AND (instr(lower(name),lower(?)) OR instr(lower(series),lower(?)) OR id=?) ORDER BY name LIMIT 12",
       )
       .all(g, q, q, q);
-    return quote(
-      rows.map((r) => `${r.name} · ${r.series} · \`${r.id}\``).join('\n') || 'No matching characters.',
-    );
-  }
-  if (a === 'view' || a === 'wishes') {
-    const who = i.options.getUser('member')?.id || u;
-    const table = a === 'view' ? 'card_owners' : 'card_wishes';
-    const rows = db
-      .prepare(
-        `SELECT c.* FROM ${table} t JOIN cards c ON c.guild IN ('',t.guild) AND c.id=t.card WHERE t.guild=? AND t.user=? ORDER BY c.name LIMIT 10 OFFSET ?`,
-      )
-      .all(g, who, ((i.options.getInteger('page') || 1) - 1) * 10);
-    return quote(rows.map((r) => `${r.name} · \`${r.id}\``).join('\n') || 'No characters on this page.');
+    if (!rows.length) return quote('No matching characters. Search by name, series or character ID.');
+    return { ...quote('**Character search** · Use an ID with \`/collection detail\` or \`/collection wish\`.'),
+      embeds: [{ color: 0x4385db, description: rows.map(r => `${custom.label(r)} · ${custom.safe(r.series)}`).join('\n') }] };
   }
   const p = player(db, g, u);
   const limit = rollLimit(db, g, u);
@@ -244,12 +241,16 @@ function respond(i, c) {
     db.prepare(
       'INSERT INTO card_upgrades VALUES(?,?,1) ON CONFLICT(guild,user) DO UPDATE SET extra_rolls=extra_rolls+1',
     ).run(g, u);
-    return quote('Hourly roll limit increased to ' + (limit + 1) + '.');
+    return quote(`Hourly roll limit increased to ${limit + 1}. · −20 gems · ${number(p.gems - 20)} gems left`);
   }
-  if (a === 'profile')
-    return quote(
-      `Gems · ${p.gems}\nRolls available · ${p.reset <= now ? limit : limit - p.rolls}/${limit}\nNext claim · ${p.claim_at <= now ? 'Ready' : `<t:${Math.ceil(p.claim_at / 1000)}:R>`}`,
-    );
+  if (a === 'profile') {
+    const available = p.reset <= now ? limit : limit - p.rolls;
+    const upgrade = limit === 15 ? 'All roll upgrades unlocked.' : p.gems >= 20 ? 'Unlock +1 hourly roll with \`/collection upgrade\` for 20 gems.' :
+      `${20 - p.gems} more gems for +1 hourly roll · \`/collection daily\``;
+    return quote([`**Collection** · ${number(p.gems)} gems`,
+      `${bar(available, limit)} ${available}/${limit} rolls${p.reset > now ? ` · Resets ${time(p.reset)}` : ' · Ready'}`,
+      `Next claim · ${p.claim_at <= now ? 'Ready' : time(p.claim_at)}`, upgrade].join('\n'));
+  }
   if (a === 'trade') {
     checkPost(i);
     const target = i.options.getUser('member', true);
@@ -265,7 +266,11 @@ function respond(i, c) {
       fail('Choose another member and one character currently owned by each player.');
     offer(db, i, 'trade', give, receive, target.id, now + 300000);
     return {
-      content: `<@${target.id}>, trade **${card(db, g, receive).name}** for **${card(db, g, give).name}**?`,
+      content: `<@${target.id}>, review this trade from <@${u}>. Offer ends ${time(now + 300000)}.`,
+      embeds: [{ color: 0x4385db, title: 'Character trade', fields: [
+        { name: 'You give', value: custom.label(card(db, g, receive)) },
+        { name: 'You receive', value: custom.label(card(db, g, give)) },
+      ], footer: { text: 'Accepting swaps both characters immediately.' } }],
       allowedMentions: { parse: [], users: [target.id] },
       components: [
         new ActionRowBuilder().addComponents(
@@ -275,18 +280,19 @@ function respond(i, c) {
       ],
     };
   }
-  if (!card(db, g, id)) fail('Unknown character. Use /collection find.');
+  const character = card(db, g, id);
+  if (!character) fail('Unknown character. Use /collection find.');
   if (a === 'wish') {
     if (db.prepare('DELETE FROM card_wishes WHERE guild=? AND user=? AND card=?').run(g, u, id).changes)
-      return quote('Removed from wishlist.');
+      return quote(`Removed from wishlist. ${custom.label(character)}`);
     db.prepare('INSERT INTO card_wishes VALUES(?,?,?)').run(g, u, id);
-    return quote('Added to wishlist.');
+    return quote(`Added to wishlist. ${custom.label(character)} · \`/collection wishes\``);
   }
   if (a !== 'release') fail('Unknown collection action.');
   if (owner(db, g, id) !== u) fail('You do not own this character.');
   db.prepare('DELETE FROM card_owners WHERE guild=? AND card=? AND user=?').run(g, id, u);
   db.prepare('UPDATE card_players SET gems=gems+10 WHERE guild=? AND user=?').run(g, u);
-  return quote('Character released. Earned 10 gems.');
+  return quote(`Released ${custom.label(character)} · +10 gems · ${number(p.gems + 10)} gems total`);
 }
 function apply(db, g, channel, u, id, action, now) {
   const o = db.prepare('SELECT * FROM card_offers WHERE guild=? AND channel=? AND id=?').get(g, channel, id);
@@ -296,18 +302,19 @@ function apply(db, g, channel, u, id, action, now) {
   let text;
   if (action === 'claim') {
     if (owner(db, g, o.card)) fail('Someone has already claimed this character.');
-    if (player(db, g, u).claim_at > now) fail('Your claim is on cooldown. See /collection profile.');
+    const next = player(db, g, u).claim_at;
+    if (next > now) fail(`Your claim is on cooldown. Next claim ${time(next)}.`);
     db.prepare('INSERT INTO card_owners VALUES(?,?,?)').run(g, o.card, u);
     db.prepare('UPDATE card_players SET claim_at=? WHERE guild=? AND user=?').run(now + 3600000, g, u);
-    text = `<@${u}> claimed **${card(db, g, o.card).name}**.`;
+    text = `<@${u}> claimed ${custom.label(card(db, g, o.card))}.`;
   } else if (action === 'trade') {
     if (owner(db, g, o.card) !== o.user || owner(db, g, o.wanted) !== u)
       fail('Ownership changed since this trade was offered.');
     const set = db.prepare('UPDATE card_owners SET user=? WHERE guild=? AND card=?');
     set.run(u, g, o.card);
     set.run(o.user, g, o.wanted);
-    text = 'Trade completed.';
-  } else text = 'Trade declined.';
+    text = `**Trade completed.**\n<@${u}> received ${custom.label(card(db, g, o.card))}.\n<@${o.user}> received ${custom.label(card(db, g, o.wanted))}.`;
+  } else text = 'Trade declined. Both players kept their characters.';
   db.prepare('DELETE FROM card_offers WHERE id=?').run(id);
   return text;
 }
@@ -328,7 +335,17 @@ async function component(i, c) {
       .run(i.guildId, i.id, i.user.id, i.channelId, receiptAction, JSON.stringify(reply), Date.now());
     return reply;
   });
-  await i.update({ content, components: [], allowedMentions: { parse: [] } });
+  const embeds = [];
+  if (action === 'claim' && i.message?.embeds?.[0]) {
+    // Keep existing artwork and roll details, replacing the now-obsolete claim timer.
+    const embed = EmbedBuilder.from(i.message.embeds[0]);
+    const att = i.message.attachments?.find?.(a => typeof a?.name === 'string' && a.name.startsWith('character.'));
+    if (att) embed.setImage('attachment://' + att.name);
+    const fields = (embed.data.fields || []).filter(field => field.name !== 'Collection');
+    embed.setFields({ name: 'Collection', value: `Claimed by <@${i.user.id}>` }, ...fields);
+    embeds.push(embed);
+  }
+  await i.update({ content, embeds, components: [], allowedMentions: { parse: [] } });
   return true;
 }
 function withArtwork(db, g, id, embed) {
@@ -401,7 +418,7 @@ module.exports = {
       async execute(i, c) {
         if (i.options.getSubcommand() === 'artwork') return artwork(i, c);
         const result = commandReply(i, c);
-        await i.reply(result);
+        await i.reply(result.flags === MessageFlags.Ephemeral ? result : publicCard(result, i.appPermissions));
       },
     },
   ],

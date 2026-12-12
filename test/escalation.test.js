@@ -37,7 +37,10 @@ function fixture(t, file = ':memory:') {
     }, async send(payload) { events.push(['feed', payload]); } };
   guild.channels = { async fetch(id) { return id === feed.id ? feed : null; } };
   const native = { id: ids.rule, guild, enabled: true, actions: [{ type: A.SendAlertMessage, metadata: { channelId: feed.id } }] };
-  guild.autoModerationRules = { async fetch(id) { return id === native.id ? native : null; } };
+  guild.autoModerationRules = { async fetch({ autoModerationRule, force }) {
+    assert.equal(force, true);
+    return autoModerationRule === native.id ? native : null;
+  } };
   guild.bans = { async create(...args) { events.push(['ban', ...args]); } };
   const values = { action: 'warn', 'native-rule': ids.rule, threshold: 2, window: 60, feed };
   const i = { guild, guildId: guild.id, user: actor.user, member: actor,
@@ -197,4 +200,77 @@ test('configuration rejects public feed, native rule without alerts, oversized t
   await assert.rejects(f.command('rule'), /valid action/);
   Object.assign(f.values, { action: 'ban', duration: null }); f.actor.permissions = new PermissionsBitField(P.ManageGuild);
   await assert.rejects(f.command('rule'), /action permission/);
+});
+
+test('rule setup and listings show monitor status, human durations, creator and revision time', async t => {
+  const f = fixture(t);
+  await f.command('rules');
+  assert.match(f.events.at(-1)[1].embeds[0].toJSON().description, /Disabled.*\n.*escalation enable/);
+  f.values.window = 5400;
+  await f.setup('timeout', 3);
+  assert.match(f.events.at(-1)[1].content, /3 alerts in 1h 30m → Timeout for 30s/);
+  await f.command('rules');
+  const result = f.events.at(-1)[1];
+  const card = result.embeds[0].toJSON();
+  assert.deepEqual(result.allowedMentions, { parse: [] });
+  assert.ok(card.description.includes(ids.feed));
+  assert.ok(card.fields[0].name.includes(ids.rule));
+  assert.match(card.fields[0].value, /3 alerts in 1h 30m → Timeout for 30s\nSaved by <@\d+> · <t:\d+:f> \(<t:\d+:R>\)/);
+  await f.command('disable');
+  await f.setup('warn', 1);
+  assert.match(f.events.at(-1)[1].content, /Monitoring is disabled[\s\S]*No DM/);
+  await f.command('remove');
+  assert.match(f.events.at(-1)[1].content, /1 alert\. Threshold removed/);
+});
+
+test('the private audit distinguishes intent, outcome and decision pages without matched content', async t => {
+  const f = fixture(t); await f.setup('timeout', 1);
+  for (let n = 1; n <= 11; n++) await f.run(n);
+  const [intent, result] = f.events.filter(([event]) => event === 'feed').map(([, payload]) => {
+    assert.deepEqual(payload.allowedMentions, { parse: [] });
+    return payload.embeds[0].toJSON();
+  });
+  assert.match(intent.title, /#1 · Timeout · Pending checks/);
+  assert.match(result.title, /#1 · Timeout · Succeeded/);
+  assert.match(intent.description, /1 alert in 1m → Timeout for 30s\n<t:\d+:f> \(<t:\d+:R>\)/);
+  await f.command('adjudications');
+  const payload = f.events.at(-1)[1];
+  assert.deepEqual(payload.allowedMentions, { parse: [] });
+  const page = payload.embeds[0].toJSON();
+  assert.equal(page.fields.length, 10);
+  assert.match(page.footer.text, /Page 1 of 2.*page:2/);
+  assert.match(page.fields[0].value, /<t:\d+:f> \(<t:\d+:R>\).*\nRule .*\nStaff feed · delivered/);
+  assert.doesNotMatch(JSON.stringify(page), /PRIVATE/);
+  f.values.page = 3;
+  await f.command('adjudications');
+  assert.match(f.events.at(-1)[1].content, /last page is 2/);
+});
+
+test('a review race records one outcome and exposes only a safe review status to the list', async t => {
+  const f = fixture(t); await f.setup('kick', 1);
+  f.target.kick = async () => { throw new Error('Discord connection'); };
+  const first = await f.run(1);
+  Object.assign(f.values, { decision: first.decision, outcome: 'not-applied', note: '**Private review** @everyone' });
+  const outcomes = await Promise.allSettled([f.command('resolve'), f.command('resolve')]);
+  assert.equal(outcomes.filter(row => row.status === 'fulfilled').length, 1);
+  const reviews = f.events.filter(([event, payload]) => event === 'feed' && /Reviewed/.test(payload.embeds[0].toJSON().title));
+  assert.equal(reviews.length, 1);
+  const fields = reviews[0][1].embeds[0].toJSON().fields;
+  assert.doesNotMatch(fields.find(field => field.name === 'Details').value, /\*\*Private|@everyone/);
+  await f.command('adjudications');
+  const decision = f.events.at(-1)[1].embeds[0].toJSON().fields[0];
+  assert.match(decision.value, /Not applied.*Reviewed by/);
+  assert.doesNotMatch(decision.value, /Private review/);
+});
+
+test('a failed review notification reports the saved decision and unavailable staff feed', async t => {
+  const f = fixture(t); await f.setup('ban', 1);
+  f.guild.bans.create = async () => { throw new Error('Uncertain'); };
+  const first = await f.run(1);
+  Object.assign(f.values, { decision: first.decision, outcome: 'applied', note: 'Confirmed in Discord' });
+  f.feed.send = async () => { throw new Error('Provider detail'); };
+  await f.command('resolve');
+  assert.match(f.events.at(-1)[1].content, /Applied.*No action was retried.*Review saved.*staff feed/);
+  assert.doesNotMatch(f.events.at(-1)[1].content, /Provider detail/);
+  assert.equal(f.c.db.prepare('SELECT audit_state FROM escalation_decisions').get().audit_state, 'unavailable');
 });

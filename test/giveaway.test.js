@@ -213,6 +213,46 @@ test('role-gated slash and button entries fetch fresh roles and reject role loss
   assert.equal(store.giveawayEntries(db, 'g', 'draw'), 1);
 });
 
+test('entry feedback gives the current count, withdrawal command, role and deadline without pinging', async () => {
+  start('draw', Date.now(), { requiredRole: '123' });
+  const saved = await execute(interaction('enter', { id: 'draw' }));
+  assert.match(saved.content, /Entry saved.*1 entry\nEnds <t:\d+:F> \(<t:\d+:R>\).*<@&123>/);
+  assert.match(saved.content, /\/giveaway leave id:draw/);
+  const button = Object.assign(interaction(''), { customId: 'eng:giveaway:draw', message: { id: 'message-draw', author: { id: 'bot' } } });
+  await feature.component(button, { db });
+  assert.equal(button.replies[0].flags, MessageFlags.Ephemeral);
+  assert.deepEqual(button.replies.at(-1).allowedMentions, { parse: [] });
+  assert.match(button.replies.at(-1).content, /Already entered.*1 entry/);
+  assert.equal(store.giveawayEntries(db, 'g', 'draw'), 1);
+  update('pause', Date.now());
+  assert.match((await execute(interaction('enter', { id: 'draw' }))).content, /paused/);
+  assert.match((await execute(interaction('info', { id: 'draw' }))).content, /Your entry: saved.*giveaway leave/);
+});
+
+test('a failed role lookup gives a private retry hint and does not add an entry', async () => {
+  start('draw', Date.now(), { requiredRole: '123' });
+  const i = interaction('enter', { id: 'draw' });
+  i.guild.members.fetch = async () => { throw new Error('service unavailable'); };
+  const reply = await execute(i);
+  assert.match(reply.content, /could not be verified.*Try again/);
+  assert.equal(i.replies[0].flags, MessageFlags.Ephemeral);
+  assert.equal(store.giveawayEntries(db, 'g', 'draw'), 0);
+});
+
+test('a passed deadline closes entry guidance before the scheduler runs and the result shows a final entry count', async () => {
+  start('draw', 1000);
+  const info = await execute(interaction('info', { id: 'draw' }));
+  assert.match(info.content, /Entries closed.*Awaiting draw/);
+  assert.doesNotMatch(info.content, /\/giveaway enter/);
+  assert.match((await execute(interaction('list'))).content, /awaiting draw/);
+  const i = interaction('end', { id: 'draw' }, P.ManageGuild);
+  await execute(i);
+  const closed = i.replies.find(r => r.announcement).announcement;
+  assert.match(closed.content, /Draw 1[\s\S]*No eligible entries[\s\S]*Entries: 0/);
+  assert.deepEqual(closed.components, []);
+  assert.deepEqual(closed.allowedMentions, { parse: [] });
+});
+
 test('management commands replay safely, show current details, and retry failed announcement edits', async () => {
   start('draw', Date.now());
   const i = interaction('edit', { id: 'draw', prize: '@everyone **New**', minutes: 5, winners: 4 }, P.ManageGuild);

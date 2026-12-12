@@ -148,3 +148,53 @@ test('failed board delivery leaves recoverable durable intent without replaying 
   await assert.rejects(f.run()); assert.equal(f.current().state, 'pending'); assert.equal(f.current().message, null);
   f.channel.send = original; f.values.sub = 'resume'; await f.run(); assert.ok(f.current().message); await f.click('accept'); assert.equal(f.current().state, 'active'); assert.equal(f.current().turns, 0);
 });
+
+test('duel boards show active HP, focus, ward, action costs and a bounded rolling log across resume', async t => {
+  const f = fixture(t), row = await f.start();
+  const latest = () => f.events.filter(e => e[0] === 'update').at(-1)[1];
+  const buttons = () => latest().components[0].toJSON().components;
+  const first = latest().embeds[0];
+  assert.match(first.description, /HP `██████████` 90\/90.*\nFocus `░░░` 0\/3/);
+  assert.match(first.fields[0].value, new RegExp(`${row.next_user}>'s turn.*<t:\\d+:R>`));
+  assert.deepEqual(buttons().map(b => b.disabled), [false, false, true, true, false]);
+  assert.deepEqual(buttons().map(b => b.custom_id), ['strike', 'ward', 'arc', 'mend', 'concede'].map(a => `arena:${row.id}:${row.version}:${a}`));
+  await f.click('ward'); await f.click('strike');
+  assert.match(latest().embeds[0].description, /Focus `█░░` 1\/3 · Ward 2/);
+  await f.click('ward'); await f.click('strike');
+  assert.equal(buttons()[2].disabled, false);
+  const log = latest().embeds[0].fields.find(field => field.name === 'Combat log').value;
+  assert.match(log, /12 warded/); assert.equal(log.split('\n').length, 3);
+  assert.match(log, /^\*\*2\*\*/);
+  f.values.sub = 'resume'; await f.run();
+  const restored = f.events.filter(e => e[0] === 'send').at(-1)[1].payload.embeds[0];
+  assert.equal(restored.fields.find(field => field.name === 'Combat log').value, log);
+  await f.click('arc'); await f.click('concede');
+  assert.deepEqual(latest().components, []);
+  assert.match(latest().embeds[0].fields[0].value, /Winner.*\n.*conceded.*\nRankings updated/);
+  assert.match(latest().embeds[0].fields.at(-1).value, /Arc/);
+});
+
+test('legacy battles without logs show their last move and keep formatting in custom names inert', async t => {
+  const f = fixture(t);
+  await f.start(); await f.click('strike');
+  const row = f.current(), state = JSON.parse(row.combat);
+  delete state.log;
+  state.a.name = '***Name***\n<@123456789012345678>';
+  f.db.prepare('UPDATE arena_matches SET combat=? WHERE id=?').run(JSON.stringify(state), row.id);
+  f.values.sub = 'status'; await f.run();
+  const board = f.events.at(-1)[1];
+  assert.deepEqual(board.components, []); assert.deepEqual(board.allowedMentions.parse, []);
+  assert.doesNotMatch(board.embeds[0].description, /\*\*\*Name|<@123456789012345678>/);
+  assert.match(board.embeds[0].fields.find(field => field.name === 'Combat log').value, /Strike/);
+  await f.click('ward');
+  assert.equal(JSON.parse(f.current().combat).log.length, 2);
+});
+
+test('training and profiles report the next power upgrade and stop showing a timer at max rank', async t => {
+  const f = fixture(t);
+  f.values.sub = 'train'; await f.run();
+  assert.match(f.events.at(-1)[1].content, /1\/20.*\n92 HP · 12 power · 3 more drills/);
+  f.db.prepare('UPDATE arena_training SET drills=20').run();
+  f.values.member = f.members.get(ids.a).user; f.values.sub = 'profile'; await f.run();
+  assert.match(f.events.at(-1)[1].content, /130 HP · 17 power.*\n.*20\/20 drills · Training complete/);
+});

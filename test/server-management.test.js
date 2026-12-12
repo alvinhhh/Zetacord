@@ -544,3 +544,201 @@ test('foreign guild events never enter durable state', async t => {
   assert.equal(s.db.prepare('SELECT count(*) AS n FROM sm_totals').get().n, 0);
   assert.equal(s.db.prepare('SELECT count(*) AS n FROM sm_invite_results').get().n, 0);
 });
+
+test('role menu setup gives publication steps, usable buttons and specific private results', async t => {
+  const s = setup(t);
+  assert.match(await roles.configure(s.interaction('list'), s.ctx), /\/rolemenu create/);
+  const create = await roles.configure(s.interaction('create', {
+    name: 'colors', title: 'Pick a color', channel: ids.channel, mode: 'single', transport: 'buttons',
+  }), s.ctx);
+  assert.match(create, /draft.*<#\d+>.*One role.*\n.*\/rolemenu option.*\/rolemenu publish/);
+  for (const [role, emoji] of [[ids.first, '🌟'], [ids.second, '🌙']]) {
+    const option = await roles.configure(s.interaction('option', {
+      name: 'colors', role, label: 'Blue\n`@everyone`', emoji, joinable: true,
+    }), s.ctx);
+    assert.match(option, /Saved <@&\d+>.*\/rolemenu publish/);
+  }
+  assert.match(await roles.configure(s.interaction('list'), s.ctx), /draft\nOne role · buttons · 2 options/);
+  const published = await roles.configure(s.interaction('publish', { name: 'colors' }), s.ctx);
+  assert.ok(published.includes(`https://discord.com/channels/${ids.guild}/${ids.channel}/${s.sends[0].id}`));
+  const { embeds, components, allowedMentions } = s.sends[0].payload;
+  assert.deepEqual(allowedMentions, { parse: [] });
+  assert.match(embeds[0].description, /replaces your previous role/);
+  assert.match(embeds[0].description, /`Blue ’@everyone’`/);
+  assert.match(embeds[0].footer.text, /same role/);
+  const buttons = components[0].toJSON().components;
+  assert.equal(buttons[0].emoji.name, '🌟');
+  assert.equal(buttons.at(-1).label, 'Clear menu roles');
+  assert.notEqual(buttons[0].style, buttons.at(-1).style);
+  const first = menuButton(s), second = menuButton(s, ids.second);
+  await feature.component(first, s.ctx);
+  await feature.component(second, s.ctx);
+  assert.equal(first.outputs[0].content, `Added <@&${ids.first}>.`);
+  assert.equal(second.outputs[0].content, `Added <@&${ids.second}>.\nRemoved <@&${ids.first}>.`);
+  assert.deepEqual(second.outputs[0].allowedMentions, { parse: [] });
+  assert.match(await roles.rank(s.interaction('join', { role: ids.second }, null, s.user), s.ctx), /already have/);
+  assert.match(await roles.rank(s.interaction('leave', { role: ids.first }, null, s.user), s.ctx), /don’t have/);
+  const clear = menuButton(s, null, true);
+  await feature.component(clear, s.ctx);
+  await feature.component(clear, s.ctx);
+  assert.match(clear.outputs.at(-1).content, /no roles from this menu/);
+  await roles.configure(s.interaction('remove-option', { name: 'colors', role: ids.first }), s.ctx);
+  assert.match(await roles.configure(s.interaction('remove-option', { name: 'colors', role: ids.second }), s.ctx), /Add another role/);
+});
+
+test('maximum role menu sizes, Unicode labels and reaction instructions serialize without clipping', async t => {
+  const s = setup(t);
+  const choices = Array.from({ length: 20 }, (_, n) => ({ role: String(300000000000000000n + BigInt(n)) }));
+  for (const choice of choices) s.makeRole(choice.role);
+  s.addMenu('colors', 'many', 'buttons', choices);
+  s.db.prepare('UPDATE sm_options SET label=?').run('A'.repeat(79) + '🙂');
+  await roles.configure(s.interaction('publish', { name: 'colors' }), s.ctx);
+  const message = s.sends[0].payload;
+  assert.equal(message.components.length, 5);
+  assert.ok(message.embeds[0].description.length < 4096);
+  for (const row of message.components) for (const button of row.toJSON().components) {
+    assert.ok(button.label.isWellFormed() && button.label.length <= 80);
+  }
+  for (let i = 1; i < 20; i++) s.addMenu(String(i).padStart(30, 'm'), 'many', 'reactions', []);
+  const list = await roles.configure(s.interaction('list'), s.ctx);
+  const view = list.embeds[0].description;
+  assert.ok(view.length <= 4096);
+  assert.equal(view.match(/published/g).length, 20);
+  s.db.prepare("UPDATE sm_menus SET transport='reactions',mode='sticky' WHERE name='colors'").run();
+  s.db.prepare("DELETE FROM sm_options WHERE role<>?").run(choices[0].role);
+  s.db.prepare("UPDATE sm_options SET emoji='🌟'").run();
+  await roles.configure(s.interaction('publish', { name: 'colors' }), s.ctx);
+  const reaction = s.sends.at(-1);
+  assert.match(reaction.payload.embeds[0].description, /Add roles only/);
+  assert.match(reaction.payload.embeds[0].footer.text, /React/);
+  assert.deepEqual(reaction.reactions, ['🌟']);
+});
+
+test('rank pages retain all published choices, respect reader and guild boundaries and refresh after changes', async t => {
+  const s = setup(t);
+  const command = feature.commands.find(c => c.data.name === 'rank');
+  const rank = s.interaction('list', {}, null, s.user);
+  await command.execute(rank, s.ctx);
+  assert.match(rank.outputs[0].content, /Ask staff/);
+  for (let i = 0; i < 3; i++) {
+    s.addMenu('m'.repeat(29) + i, ['many', 'sticky', 'remove-only'][i], 'buttons',
+      Array.from({ length: 20 }, (_, j) => ({ role: String(300000000000000000n + BigInt(20 * i + j)) })));
+  }
+  s.db.prepare('UPDATE sm_options SET label=?').run('a'.repeat(80));
+  await command.execute(rank, s.ctx);
+  let result = rank.outputs.at(-1);
+  assert.match(result.content, /Ranks · 60.*Page 1\/6/);
+  const first = result.components[0].toJSON().components;
+  assert.equal(first[0].disabled, true);
+  const seen = new Set();
+  const select = { guild: s.guild, user: s.user.user, message: { flags: { has: flag => flag === 64 } },
+    update: p => { result = p; } };
+  for (let page = 1; page <= 6; page++) {
+    assert.ok(result.content.length <= 2000);
+    assert.deepEqual(result.allowedMentions, { parse: [] });
+    assert.match(result.content, page <= 2 ? /Join or leave/ : page <= 4 ? /Join only/ : /Leave only/);
+    for (const match of result.content.matchAll(/<@&(\d+)>/g)) seen.add(match[1]);
+    const next = result.components[0].toJSON().components[1];
+    if (page < 6) await feature.component({ ...select, customId: next.custom_id }, s.ctx);
+    else assert.equal(next.disabled, true);
+  }
+  assert.equal(seen.size, 60);
+  const impostor = { ...s.interaction('list'), customId: first[1].custom_id };
+  await feature.component(impostor, s.ctx);
+  assert.match(impostor.outputs[0].content, /own list/);
+  assert.equal(impostor.outputs[0].flags, 64);
+  assert.equal(await feature.component({ ...select, guild: { id: 'other' }, customId: first[1].custom_id }, s.ctx), false);
+  s.db.prepare('UPDATE sm_menus SET message=NULL').run();
+  await feature.component({ ...select, customId: first[1].custom_id }, s.ctx);
+  assert.match(result.content, /No ranks/);
+  assert.deepEqual(result.components, []);
+});
+
+test('autoroles report human-readable delays, pending counts and exact cancellation results', async t => {
+  const s = setup(t);
+  assert.match(await roles.autorole(s.interaction('list'), s.ctx), /\/servermanage autorole set/);
+  const saved = await roles.autorole(s.interaction('set', { role: ids.first, seconds: 90061 }), s.ctx);
+  assert.match(saved, /<@&\d+> after 1d 1h 1m 1s/);
+  roles.memberAdd(s.user, s.ctx, 1000000);
+  assert.match(await roles.autorole(s.interaction('list'), s.ctx), /1d 1h 1m 1s after joining · 1 queued/);
+  assert.match(await roles.autorole(s.interaction('remove', { role: ids.first }), s.ctx), /Canceled 1 queued assignment\./);
+});
+
+test('staff reports explain invite uncertainty and keep codes and raw reasons out of the feed', async t => {
+  const s = setup(t), query = s.interaction('invites', { member: ids.user });
+  assert.match(await invites.report(query, s.ctx), /30 days/);
+  const saved = await feeds.configure(s.interaction('set', { channel: ids.staff, events: 'member, role, member' }), s.ctx);
+  assert.match(saved, /<#\d+>.*\nmember · role\n/);
+  const states = [
+    ['attributed', 'single_increment'], ['unknown', 'baseline_unavailable'], ['ambiguous', 'concurrent_joins'],
+    ['vanity', 'vanity_increment'], ['unknown', 'snapshot_unavailable'],
+  ];
+  for (const [index, [status, reason]] of states.entries()) {
+    s.db.prepare('INSERT INTO sm_invite_results VALUES(?,?,?,?,?,?,?,?)')
+      .run(ids.guild, ids.user, 1700000000000 + index * 1000, status, 'SECRET-CODE', status === 'attributed' ? ids.actor : null, reason, 1700000000000);
+  }
+  const summary = await invites.report(query, s.ctx);
+  assert.match(summary, /Likely match.*<@\d+>/);
+  assert.match(summary, /Ambiguous.*Several members/);
+  assert.match(summary, /custom invite/);
+  assert.match(summary, /<t:1700000004:f> · <t:1700000004:R>/);
+  assert.doesNotMatch(summary, /SECRET|increment|unavailable_/);
+  feeds.memberAdd(s.user, s.ctx, { status: 'ambiguous', reason: 'concurrent_joins', code: 'SECRET-CODE' });
+  const roles = offset => ({ cache: new Map(Array.from({ length: 150 }, (_, i) => [String(10000000000000000000n + BigInt(i + offset)), true])) });
+  feeds.memberUpdate({ roles: roles(0) }, { ...s.user, roles: roles(300) }, s.ctx);
+  await feeds.serverEvent('roleUpdate', s.roleMap.get(ids.first), s.ctx);
+  await feeds.tick(s.client, s.ctx, Date.now() + 10);
+  assert.equal(s.sends.length, 3);
+  assert.match(s.sends[0].payload.content, /Several members/);
+  assert.match(s.sends[1].payload.content, /Added.*\+120 more\nRemoved.*\+120 more/);
+  assert.match(s.sends[2].payload.content, /Role updated/);
+  for (const { payload } of s.sends) {
+    assert.deepEqual(payload.allowedMentions, { parse: [] });
+    assert.ok(payload.content.length <= 2000);
+    assert.match(payload.content, /<t:\d+:R> · Event #/);
+    assert.doesNotMatch(payload.content, /SECRET|concurrent_joins/);
+  }
+  feeds.memberRemove(s.user, s.ctx);
+  assert.match(await feeds.configure(s.interaction('off'), s.ctx), /Discarded 1 queued event\./);
+});
+
+test('activity reports distinguish UTC period totals, lifetime totals, fractional peaks and empty periods', async t => {
+  const s = setup(t), now = Date.parse('2026-12-06T12:00:00Z');
+  const args = { metric: 'voice_minutes', days: 1 };
+  const query = s.interaction('activity', args);
+  assert.match(await activity.report(query, s.ctx, now), /Voice minutes · 1 UTC day\*\*.*\n.*\nNo recorded activity.*public voice/);
+  activity.record(s.ctx, ids.guild, 'voice_minutes', 10, now - 86400000);
+  activity.record(s.ctx, ids.guild, 'voice_minutes', 0.25, now);
+  const text = await activity.report(query, s.ctx, now);
+  assert.match(text, /0\.25 in this period · 10\.25 recorded overall/);
+  assert.match(text, /`2026-12-06` · 0\.25/);
+  args.format = 'chart';
+  const chart = await activity.report(query, s.ctx, now);
+  assert.match(chart.content, /10\.25 recorded overall/);
+  assert.match(chart.files[0].description, /Daily peak 0\.25\./);
+  assert.equal(chart.files[0].attachment.readUInt32BE(16), 800);
+  const milestone = { metric: 'messages', channel: ids.channel, threshold: 1 };
+  assert.match(await activity.configure(s.interaction('set', milestone), s.ctx), /1 message\*\* · <#\d+>/);
+  activity.record(s.ctx, ids.guild, 'messages', 1, now);
+  await activity.tick(s.client, s.ctx, now);
+  assert.match(s.sends[0].payload.content, /1 message recorded/);
+  assert.deepEqual(s.sends[0].payload.allowedMentions, { parse: [] });
+  assert.match(await activity.configure(s.interaction('set', milestone), s.ctx), /Already announced/);
+  assert.match(await activity.configure(s.interaction('remove', milestone), s.ctx), /Removed/);
+  assert.match(await activity.configure(s.interaction('remove', milestone), s.ctx), /No milestone/);
+});
+
+test('menu status links only to channels that still pass current public visibility checks', async t => {
+  const s = setup(t);
+  s.addMenu();
+  const command = s.interaction('list');
+  assert.ok((await roles.configure(command, s.ctx)).includes(`<#${ids.channel}>`));
+  s.channel.privateOnly = true;
+  const restricted = await roles.configure(command, s.ctx);
+  assert.match(restricted, /Check channel access/);
+  assert.ok(!restricted.includes(ids.channel));
+  s.guild.channels.fetch = async () => { throw new Error('unavailable'); };
+  assert.match(await roles.configure(command, s.ctx), /Check channel access/);
+  s.actor.permissions = bits([]);
+  await assert.rejects(roles.configure(command, s.ctx), /Manage Server/);
+});

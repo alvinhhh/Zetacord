@@ -467,3 +467,140 @@ test('Discord mutation adapter handles expected input errors and returns bounded
   await arcade.commands[0].execute(i, { db: g.db });
   assert.ok(payload.content.length <= 2000);
 });
+
+function discord(t) {
+  const g = game(t);
+  let current = 0, index = 0;
+  t.mock.method(Date, 'now', () => current);
+  const run = async (action, options = {}, id = `view-${++index}`) => {
+    let reply;
+    await arcade.commands[0].execute({ guildId: 'guild', user: { id: 'user' }, id, options: {
+      getSubcommand: () => action, getString: key => options[key] ?? null, getInteger: key => options[key] ?? null,
+    }, reply: payload => { reply = payload; } }, { db: g.db });
+    assert.equal(reply.flags, 64);
+    assert.deepEqual(reply.allowedMentions, { parse: [] });
+    assert.ok(reply.content.length <= 2000);
+    for (const field of reply.embeds?.[0].fields || []) assert.ok(field.value.length <= 1024);
+    return reply;
+  };
+  return { ...g, run, clock: value => { current = value; } };
+}
+
+test('plots use persisted planting times, stop short of 100% and switch to harvest at the boundary', async t => {
+  const g = discord(t);
+  await g.run('plant', { crop: 'turnip', plot: 1 });
+  g.clock(5 * MINUTE);
+  const half = await g.run('farm');
+  assert.match(half.embeds[0].fields[0].value, /█████░░░░░` 50%/);
+  assert.match(half.embeds[0].fields[0].value, /Ready <t:600:R>/);
+  assert.match(half.embeds[0].fields[1].name, /Plot 2 · Empty/);
+  g.clock(10 * MINUTE - 1);
+  assert.match((await g.run('farm')).embeds[0].fields[0].value, /99%/);
+  g.clock(10 * MINUTE);
+  const ripe = await g.run('farm');
+  assert.match(ripe.embeds[0].fields[0].value, /100% · Ready to harvest/);
+  assert.match(ripe.content, /1\/3 ready.*\n.*\/arcade harvest/);
+  assert.match((await g.run('harvest')).content, /2 × Turnip · 8 coins/);
+});
+
+test('shop, inventory and catch receipts show real unlocks, stack prices, XP and the cap', async t => {
+  const g = discord(t);
+  const fish = await g.run('fish', {}, 'catch');
+  const item = Object.keys(g.inventory()).find(id => items[id].value);
+  assert.match(fish.content, /Next cast <t:60:R>/);
+  assert.match(fish.embeds[0].fields[0].name, /New species/);
+  assert.match(fish.embeds[0].fields[0].value, new RegExp('Sell for ' + items[item].value));
+  assert.match(fish.embeds[0].fields.at(-1).value, /88 XP to level 2.*\nLevel 2 unlocks Lantern lake and Berry seed/);
+  g.setXP(400);
+  const shop = await g.run('shop');
+  assert.match(JSON.stringify(shop), /Willow rod.*90 coins short/);
+  assert.match(JSON.stringify(shop), /Level 5 \+ Willow rod/);
+  assert.deepEqual(await g.run('fish', {}, 'catch'), fish);
+  for (const id of Object.keys(items)) g.db.prepare('INSERT OR REPLACE INTO arcade_inventory VALUES (?,?,?,?)').run('guild', 'user', id, store.LIMIT);
+  const inventory = await g.run('inventory');
+  assert.match(inventory.embeds[0].fields[0].value, /1,000,000 × Pearlfin.*90,000,000 coins/);
+  assert.match(inventory.embeds[0].fields.at(-1).value, /\/market sell/);
+  const sale = await g.run('sell', { item: 'pearlfin', quantity: 1000 }, 'sale');
+  assert.match(sale.content, /Sold 1,000 × Pearlfin.*90,000 coins.*\n.*999,000 left/);
+  g.setXP(economy.MAX);
+  assert.match((await g.run('profile')).content, /XP cap reached/);
+  assert.deepEqual(await g.run('sell', { item: 'pearlfin', quantity: 1000 }, 'sale'), sale);
+  assert.match(await g.run('achievements').then(p => p.content), /Earned.*First catch/);
+});
+
+test('pet status recommends care, respects the cooldown and replays a dated training snapshot', async t => {
+  const g = discord(t);
+  await g.run('start'); g.fund();
+  const adopted = await g.run('adopt', { species: 'cat' });
+  assert.match(JSON.stringify(adopted), /Fullness.*80\/100.*Mood.*80\/100/);
+  const trained = await g.run('train', {}, 'training');
+  assert.match(JSON.stringify(trained), /Training 1\/10 · 2 pet food.*Next training <t:1800:R>/);
+  g.clock(30 * MINUTE);
+  assert.match(JSON.stringify(await g.run('pet')), /Ready for .*\/arcade train/);
+  await g.run('train');
+  g.clock(HOUR); await g.run('train');
+  assert.match(JSON.stringify(await g.run('pet')), /Active · Double catches/);
+  g.clock(24 * HOUR);
+  const needs = await g.run('pet');
+  assert.match(JSON.stringify(needs), /Paused.*activity:feed.*activity:play.*Buy pet food/);
+  assert.deepEqual(await g.run('train', {}, 'training'), trained);
+});
+
+test('adventure buttons bind actor, message, route and stage, survive delivery retries and never reveal rolls', async t => {
+  const { ComponentType, MessageFlags, PermissionFlagsBits } = require('discord.js');
+  const g = discord(t), guildId = '100000000000000001', user = { id: '100000000000000002' };
+  const context = { db: g.db, config: { server: { id: guildId } } };
+  const client = { user: { id: '100000000000000003', bot: true } };
+  let panel, error, count = 0;
+  const begin = () => arcade.commands[0].execute({ guildId, user, id: `begin-${++count}`,
+    options: { getSubcommand: () => 'adventure', getString: () => null }, reply: p => { panel = p; } }, context);
+  const buttons = () => panel.components[0].toJSON().components.map(b => ({ ...b, customId: b.custom_id }));
+  const click = (index, extras = {}) => ({
+    id: `route-${++count}`, guildId, channelId: 'c', client, user, isButton: () => true, componentType: ComponentType.Button,
+    customId: buttons()[index].customId, message: { author: client.user, channelId: 'c', flags: { has: flag => flag === MessageFlags.Ephemeral },
+      components: [{ type: ComponentType.ActionRow, components: buttons() }] },
+    reply: p => { error = p; }, update: p => { panel = p; }, ...extras,
+  });
+  await begin();
+  assert.match(panel.content, /1\/3.*Ends <t:1200:R>/);
+  assert.ok(!JSON.stringify(panel).includes('"rolls"'));
+  assert.ok(buttons().every(b => b.customId.length <= 100));
+  const old = click(0);
+  await arcade.component(click(0, { user: { id: '100000000000000004' } }), context);
+  assert.match(error.content, /Only the player/);
+  const fake = click(0); fake.message.author = { bot: true, id: 'other' };
+  await arcade.component(fake, context); assert.match(error.content, /unavailable/);
+  const publicClick = click(0, { channel: { isThread: () => true }, memberPermissions: { has: bit => bit === PermissionFlagsBits.SendMessages } });
+  publicClick.message.flags.has = () => false;
+  await arcade.component(publicClick, context); assert.match(error.content, /permission/);
+  assert.equal(store.adventure(g.db, guildId, user.id, 0).stage, 0);
+  await assert.rejects(arcade.component({ ...old, update() { throw Error('delivery failed'); } }, context), /delivery failed/);
+  await arcade.component(old, context);
+  assert.match(panel.content, /2\/3/);
+  await arcade.component({ ...old, id: 'extra' }, context);
+  assert.match(error.content, /scene has changed/);
+  await arcade.component(click(0), context);
+  assert.match(panel.content, /3\/3/);
+  assert.equal(buttons()[0].disabled, true); assert.equal(buttons()[1].disabled, false);
+  await arcade.component(click(0), context); assert.match(error.content, /unavailable/);
+  await arcade.component(old, context); assert.match(panel.content, /3\/3/);
+  const finish = click(1);
+  await arcade.component(finish, context);
+  assert.deepEqual(panel.components, []); assert.match(panel.content, /Journey complete/);
+  const after = store.profile(g.db, guildId, user.id, 0);
+  await arcade.component(finish, context); assert.deepEqual(store.profile(g.db, guildId, user.id, 0), after);
+  g.clock(30 * MINUTE); await begin();
+  await arcade.component({ ...old, id: 'different-trip' }, context);
+  assert.match(error.content, /scene has changed/);
+  assert.equal(store.adventure(g.db, guildId, user.id, 30 * MINUTE).stage, 0);
+  g.clock(50 * MINUTE); await arcade.component(click(1), context);
+  assert.match(error.content, /expired/); assert.equal(error.flags, MessageFlags.Ephemeral);
+  g.clock(60 * MINUTE); await begin();
+  const plain = click(1, { channel: { isThread: () => true }, memberPermissions: { has: bit => bit === PermissionFlagsBits.SendMessagesInThreads },
+    appPermissions: { has: bit => bit !== PermissionFlagsBits.EmbedLinks } });
+  plain.message.flags.has = () => false;
+  await arcade.component(plain, context);
+  assert.match(panel.content, /2\/3[\s\S]*Help courier[\s\S]*Search clearing/);
+  assert.deepEqual(panel.embeds, []);
+  assert.equal(buttons().length, 2);
+});

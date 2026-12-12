@@ -111,26 +111,56 @@ const commands = [
   }),
 ];
 
+const wordle = require('./games/wordle');
+const boardgame = require('./games/boardgame');
+const cardGames = require('./games/cards');
+const poker = require('./games/poker');
+const party = require('./games/party');
+
 const starters = new Map([
   ['trivia', commands.find(command => command.data.name === 'trivia').execute],
   ['tictactoe', commands.find(command => command.data.name === 'tictactoe').execute],
   ['daily', daily.commands[0].execute],
+  ['wordle', wordle.startGame],
+  ['connect4', boardgame.startGame('connect4')],
+  ['battleship', boardgame.startGame('battleship')],
+  ['blackjack', cardGames.startGame('blackjack')],
+  ['uno', cardGames.startGame('uno')],
+  ['poker', poker.startGame],
+  ['mafia', party.startGame('mafia')],
+  ['spyfall', party.startGame('spyfall')],
   ['arcade', require('./arcade').startGame],
   ['capsule', require('./creatures').startGame],
 ]);
+const opponentGames = new Set(['tictactoe', 'connect4', 'battleship']);
 commands.push({
   data: new SlashCommandBuilder().setName('game').setDescription('Start a game')
     .addSubcommand(sub => sub.setName('start').setDescription('Choose a game to start')
       .addStringOption(option => option.setName('game').setDescription('Game to play').setRequired(true)
-        .addChoices({ name: 'Trivia', value: 'trivia' }, { name: 'Tic-tac-toe', value: 'tictactoe' },
-          { name: 'Daily word scramble', value: 'daily' }, { name: 'Arcade starter supplies', value: 'arcade' },
-          { name: 'Creature capsule', value: 'capsule' }))
-      .addUserOption(option => option.setName('opponent').setDescription('Player to invite for tic-tac-toe'))),
+        .addChoices(
+          { name: 'Trivia', value: 'trivia' },
+          { name: 'Tic-tac-toe', value: 'tictactoe' },
+          { name: 'Daily word scramble', value: 'daily' },
+          { name: 'Daily Wordle', value: 'wordle' },
+          { name: 'Connect 4', value: 'connect4' },
+          { name: 'Battleship', value: 'battleship' },
+          { name: 'Multiplayer Blackjack', value: 'blackjack' },
+          { name: 'Multiplayer Uno', value: 'uno' },
+          { name: 'Texas Hold’em Poker', value: 'poker' },
+          { name: 'Mafia / Werewolf', value: 'mafia' },
+          { name: 'Spyfall', value: 'spyfall' },
+          { name: 'Arcade starter supplies', value: 'arcade' },
+          { name: 'Creature capsule', value: 'capsule' },
+        ))
+      .addUserOption(option => option.setName('opponent').setDescription('Player to invite for two-player games'))),
   async execute(i, context) {
     const game = i.options.getString('game', true);
-    if (!starters.has(game)) return i.reply(privateReply('Choose a game from the list.'));
-    if (game !== 'tictactoe' && i.options.getUser('opponent'))
-      return i.reply(privateReply('Only tic-tac-toe takes an opponent.'));
+    if (!starters.has(game)) return i.reply(privateReply('Choose a game from \`/game start\`. Try Trivia for a solo quiz or Tic-tac-toe with an opponent.'));
+    const opponent = i.options.getUser('opponent');
+    if (opponentGames.has(game) && (!opponent || opponent.bot || opponent.id === i.user.id))
+      return i.reply(privateReply('Choose another server member in \`opponent\`. The invitation will appear in this channel.'));
+    if (!opponentGames.has(game) && opponent)
+      return i.reply(privateReply('Clear \`opponent\` and run \`/game start\` again. Only Tic-tac-toe, Connect 4 and Battleship take an opponent.'));
     return starters.get(game)(i, context);
   },
 });
@@ -165,7 +195,7 @@ async function component(i) {
     const message = await i.fetchReply();
     if (!offered(message, i, id)) error = 'This control has expired. Use the current board.';
     else {
-      const next = engine.move(i, fields, seconds(i));
+      const next = engine.move(i, fields, seconds(i), message);
       if (next.error) error = next.error;
       else if (kind === 'ttt' && !await canPost(i, fields.slice(0, 2))) error = 'Both players and the bot need permission to view and post in an active channel.';
       else await i.editReply(next);
@@ -179,4 +209,4 @@ async function component(i) {
 }
 
 for (const command of commands) command.data.setDMPermission(false);
-module.exports = { commands, component };
+module.exports = { init: daily.init, commands, component };

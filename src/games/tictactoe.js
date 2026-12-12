@@ -1,11 +1,11 @@
 const { ActionRowBuilder, ButtonBuilder, ButtonStyle, SlashCommandBuilder } = require('discord.js');
 const wins = [[0,1,2], [3,4,5], [6,7,8], [0,3,6], [1,4,7], [2,5,8], [0,4,8], [2,4,6]];
 
+const square = cell => 'ABC'[cell % 3] + (Math.floor(cell / 3) + 1);
+const winningLine = board => wins.find(([a, b, c]) => board[a] !== '-' && board[a] === board[b] && board[b] === board[c]);
 function outcome(board) {
-  for (const [a, b, c] of wins) {
-    if (board[a] !== '-' && board[a] === board[b] && board[b] === board[c]) return board[a];
-  }
-  return board.includes('-') ? null : 'draw';
+  const line = winningLine(board);
+  return line ? board[line[0]] : board.includes('-') ? null : 'draw';
 }
 function player(board) {
   return board.split('x').length === board.split('o').length ? 'x' : 'o';
@@ -17,31 +17,37 @@ function invite(x, o, end) {
   const choices = [['accept', 'Accept', ButtonStyle.Success], ['decline', 'Decline', ButtonStyle.Secondary],
     ['cancel', 'Cancel', ButtonStyle.Secondary]];
   return {
-    content: `<@${o}>, <@${x}> invited you to tic-tac-toe. Invitation expires <t:${end}:R>.`,
+    content: `**Tic-tac-toe** · Invitation expires <t:${end}:R>\n<@${o}>, <@${x}> invited you to play.\nYou play **O**. The challenger starts as **X**.`,
     allowedMentions: { parse: [], users: [o] },
     components: [new ActionRowBuilder().addComponents(choices.map(([action, label, style]) =>
       new ButtonBuilder().setCustomId(controls(x, o, end, 'invite', action)).setLabel(label).setStyle(style)))],
   };
 }
-function display(x, o, end, board) {
+function display(x, o, end, board, last) {
   const result = outcome(board);
+  const line = winningLine(board);
   const owners = { x, o };
+  const turn = player(board);
   let status;
-  if (result === 'draw') status = 'Draw.';
-  else if (result) status = `<@${owners[result]}> wins!`;
-  else status = `<@${owners[player(board)]}>, choose an empty square.`;
+  if (result === 'draw') status = '**Draw** · All 9 squares filled.';
+  else if (result) status = `<@${owners[result]}> wins! **${line.map(square).join(' → ')}**`;
+  else status = `**${turn.toUpperCase()} to move** · <@${owners[turn]}>, choose an empty square.`;
   const rows = [];
   for (let start = 0; start < 9; start += 3) {
     const row = new ActionRowBuilder();
     for (let cell = start; cell < start + 3; cell++) {
       const mark = board[cell];
-      const style = { x: ButtonStyle.Primary, o: ButtonStyle.Success, '-': ButtonStyle.Secondary }[mark];
+      const style = line ? (line.includes(cell) ? ButtonStyle.Success : ButtonStyle.Secondary) :
+        { x: ButtonStyle.Primary, o: ButtonStyle.Success, '-': ButtonStyle.Secondary }[mark];
       row.addComponents(new ButtonBuilder().setCustomId(controls(x, o, end, board, cell))
-        .setLabel(mark === '-' ? 'ABC'[cell % 3] + (Math.floor(cell / 3) + 1) : mark.toUpperCase()).setStyle(style).setDisabled(Boolean(result) || mark !== '-'));
+        .setLabel(mark === '-' ? square(cell) : mark.toUpperCase()).setStyle(style).setDisabled(Boolean(result) || mark !== '-'));
     }
     rows.push(row);
   }
-  return { content: `**Tic-tac-toe** · Ends <t:${end}:R>\nX · <@${x}>    O · <@${o}>\n${status}`,
+  const clock = result ? 'Game over' : `Ends <t:${end}:R>`;
+  const note = result ? 'Play again with \`/tictactoe\`.' : last === undefined ? 'Complete a row, column or diagonal.' :
+    `Last move · ${board[last].toUpperCase()} at ${square(last)}`;
+  return { content: `**Tic-tac-toe** · ${clock}\n**X** <@${x}>    **O** <@${o}>\n${status}\n${note}`,
     components: rows, allowedMentions: { parse: [] } };
 }
 
@@ -68,7 +74,7 @@ function move(i, fields, now) {
   if (!/^[0-8]$/.test(action) || board[Number(action)] !== '-') return { error: 'Choose an empty square.' };
   if (now >= end) return { content: 'This game expired. Start another with /tictactoe.', components: [] };
   const cell = Number(action);
-  return display(x, o, end, board.slice(0, cell) + player(board) + board.slice(cell + 1));
+  return display(x, o, end, board.slice(0, cell) + player(board) + board.slice(cell + 1), cell);
 }
 
 const data = new SlashCommandBuilder().setName('tictactoe').setDescription('Invite a member to play tic-tac-toe').setDMPermission(false)

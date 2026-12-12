@@ -366,3 +366,93 @@ test('maximum shop and inventory pages fit Discord content limits with escaped n
     assert.ok(inventory.content.length < 2000, `inventory page ${page}: ${inventory.content.length}`);
   }
 });
+
+test('balance, rewards and transfers report actual grouped balances and private claim timers', async () => {
+  coins('alice', 12500);
+  const daily = interaction('daily');
+  const result = await execute('economy', daily, { config: { client: { color: '#123abc' } } });
+  assert.equal(result.embeds[0].color, 0x123abc);
+  assert.equal(daily.replies[0].flags, MessageFlags.Ephemeral);
+  assert.deepEqual(result.allowedMentions, { parse: [] });
+  assert.match(result.embeds[0].fields[0].value, /12,600 coins/);
+  const reset = Math.ceil((store.member(db, 'g', 'alice').daily_at + store.DAY) / 1000);
+  assert.equal(result.embeds[0].fields[1].value, `<t:${reset}:R>`);
+  assert.match((await execute('economy', interaction('daily'))).content, /Available <t:\d+:R>/);
+  const balance = await execute('economy', interaction('balance'));
+  assert.equal(balance.embeds[0].fields[0].value, `Available <t:${reset}:R>`);
+  assert.equal(balance.embeds[0].fields[1].value, 'Ready now');
+  const viewer = interaction('balance', { member: { id: 'alice' } }); viewer.user.id = 'bob';
+  assert.equal((await execute('economy', viewer)).embeds[0].fields, undefined);
+  const pay = interaction('pay', { member: { id: 'bob' }, amount: 1100 });
+  const sent = await execute('economy', pay);
+  assert.match(sent.embeds[0].description, /1,100 coins.*<@bob>/);
+  assert.equal(sent.embeds[0].fields[0].value, '11,500 coins');
+  assert.deepEqual(sent.allowedMentions, { parse: [] });
+  assert.deepEqual(await execute('economy', pay), sent);
+  assert.equal(store.member(db, 'g', 'bob').coins, 1100);
+  assert.match((await execute('economy', interaction('leaderboard'))).embeds[0].description, /#1.*alice.*11,500\n?.*[\s\S]*#2.*bob.*1,100/);
+});
+
+test('empty boards and inventory have actionable next steps without implicitly enrolling anyone', async () => {
+  for (const [name, hint] of [['points', /points adjust/], ['xp', /xp enroll/], ['economy', /economy daily/]]) {
+    const payload = await execute(name, interaction('leaderboard'));
+    assert.match(payload.embeds[0].description, hint);
+  }
+  assert.match((await execute('economy', interaction('inventory'))).content, /economy shop/);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM engagement_members').get().n, 0);
+});
+
+test('near-cap balances explain the full work range without claiming coins', async () => {
+  coins('alice', store.MAX - 28);
+  const balance = (await execute('economy', interaction('balance'))).embeds[0];
+  assert.match(balance.fields[0].value, /room for 100 coins/);
+  assert.match(balance.fields[1].value, /20–50.*28/);
+  assert.equal(store.member(db, 'g', 'alice').work_at, null);
+  assert.equal(store.progress({ xp: 29, level: 0, next: 100 }).percent, 29);
+});
+
+test('choosing rank colors previews only an enrolled member’s own card', async () => {
+  const cards = require('../src/personalization'); cards.init(db);
+  const style = async () => {
+    const i = interaction('style', { background: '#1a1b1c', accent: '#9DDCDC' });
+    i.member = { id: 'alice', displayName: 'Player' };
+    await cards.commands[0].execute(i, { db });
+    return i.replies[0];
+  };
+  const hidden = await style();
+  assert.equal(hidden.files, undefined);
+  assert.match(hidden.content, /xp enroll/);
+  assert.equal(store.member(db, 'g', 'alice').opted_in, 0);
+  store.optIn(db, 'g', 'alice', true);
+  store.adjustXP(db, 'g', 'alice', 1250);
+  const preview = await style();
+  assert.equal(preview.flags, MessageFlags.Ephemeral);
+  assert.match(preview.files[0].description, /Rank 1.*Level 3.*1,250 XP.*350 XP/);
+  assert.deepEqual(preview.allowedMentions, { parse: [] });
+});
+
+test('rank and welcome PNGs retain margins, level-relative fill and legible progress with matching colors', async () => {
+  const { createCanvas, loadImage } = require('@napi-rs/canvas');
+  const cards = require('../src/personalization');
+  cards.init(db);
+  const style = { background: '#000000', accent: '#000000' };
+  const name = '👩🏽‍🚀漢W'.repeat(9);
+  const read = async (buffer, height) => {
+    const img = await loadImage(buffer);
+    assert.deepEqual([img.width, img.height], [800, height]);
+    const ctx = createCanvas(800, height).getContext('2d');
+    ctx.drawImage(img, 0, 0);
+    const edge = ctx.getImageData(779, 0, 21, height).data;
+    assert.ok(edge.every((value, index) => index % 4 === 3 || !value));
+    return (x, y) => ctx.getImageData(x, y, 1, 1).data[0];
+  };
+  const half = await read(cards.renderCard(name, { level: 1, next: 400, xp: 250, position: 1234567 }, style), 256);
+  assert.ok(half(398, 213) > 240 && half(402, 213) < 80);
+  assert.equal(half(38, 204), 0);
+  const full = await read(cards.renderCard('W'.repeat(32), { level: 3162, next: 100 * 3163 ** 2, xp: store.MAX, position: 1 }, style), 256);
+  assert.ok(full(752, 213) > 240);
+  db.prepare('INSERT INTO welcome_styles VALUES(?,?,?)').run('g', style.background, style.accent);
+  const welcome = cards.welcomeCard(db, { displayName: name, guild: { id: 'g', name: 'W'.repeat(100), memberCount: 12345 } });
+  await read(welcome.attachment, 240);
+  assert.match(welcome.description, /joined W/);
+});

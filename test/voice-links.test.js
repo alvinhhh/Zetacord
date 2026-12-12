@@ -144,3 +144,108 @@ test('restoration keeps newly introduced unrelated member permissions instead of
   f.connect(null); await f.reconcile(); const current = f.text.permissionOverwrites.cache.get(ids.user);
   assert.equal(current.allow.bitfield, P.AttachFiles); assert.equal(current.deny.bitfield, 0n);
 });
+
+test('voice link setup, empty results, healthy status and cleanup guide the next action privately', async t => {
+  const f = fixture(t);
+  f.interaction.deferReply = async options => { assert.equal(options.flags, 64); f.interaction.deferred = true; };
+  const run = async sub => {
+    f.values.sub = sub;
+    await f.run();
+    const response = f.events.at(-1)[1];
+    assert.deepEqual(response.allowedMentions, { parse: [] });
+    return response.content;
+  };
+  assert.match(await run('list'), /\/voicelink set/);
+  assert.match(await run('remove'), /voice ID.*\/voicelink list/);
+  assert.match(await run('reconcile'), /No voice links remain/);
+  f.connect(ids.voice);
+  const saved = await run('set');
+  assert.ok(saved.includes(`<#${ids.voice}> → <#${ids.text}>`));
+  assert.match(saved, /View Channel and Read Message History/);
+  const active = await run('list');
+  assert.match(active, /1 enabled · 0 restoring/);
+  assert.match(active, /1 active/);
+  assert.ok(active.includes(`Voice ID ${ids.voice}`));
+  assert.match(active, /\/voicelink remove/);
+  assert.match(await run('reconcile'), /Checked 1 voice link\./);
+  assert.match(await run('remove'), /Previous member access restored/);
+});
+
+test('failed grants and restorations display actionable status without request details or member IDs', async t => {
+  const f = fixture(t);
+  f.connect(ids.voice);
+  const edit = f.text.permissionOverwrites.edit;
+  f.text.permissionOverwrites.edit = async (...args) => {
+    await edit(...args);
+    throw Object.assign(new Error('token=SECRET'), { code: 50013 });
+  };
+  await f.run();
+  const status = () => f.events.at(-1)[1].content;
+  assert.match(status(), /Manage Roles.*\/voicelink list/);
+  assert.doesNotMatch(status(), /token|SECRET|50013/);
+  f.values.sub = 'list';
+  await f.run();
+  assert.match(status(), /1 pending/);
+  assert.match(status(), /\/voicelink reconcile/);
+  assert.ok(!status().includes(ids.user));
+  f.text.permissionOverwrites.edit = edit;
+  f.values.sub = 'remove';
+  f.text.denied.add(ids.bot);
+  await f.run();
+  assert.match(status(), /restoration is pending for 1 member\./);
+  assert.match(status(), /Manage Roles/);
+  f.values.sub = 'reconcile';
+  await f.run();
+  assert.match(status(), /1 needs attention/);
+  f.values.sub = 'list';
+  await f.run();
+  assert.match(status(), /0 enabled · 1 restoring/);
+  assert.doesNotMatch(status(), /1 active/);
+  f.text.denied.clear();
+  await f.reconcile();
+  await f.run();
+  assert.match(status(), /No voice links/);
+});
+
+test('all 25 voice links and their failures fit Discord limits without exposing stored error strings', async t => {
+  const f = fixture(t);
+  const db = store(f.db);
+  const voices = [];
+  for (let i = 0; i < 25; i++) {
+    const voice = String(10000000000000000000n + BigInt(i));
+    const text = String(11000000000000000000n + BigInt(i));
+    f.link({ id: voice }, { id: text });
+    const link = db.link(ids.guild, voice);
+    voices.push(voice);
+    db.capture(link, ids.user);
+    db.error('link', link, { expose: true, message: `SECRET @everyone ${i ? 'Read Message History' : 'invalid payload'}` });
+  }
+  f.values.sub = 'list';
+  await f.run();
+  const payload = f.events.at(-1)[1];
+  assert.match(payload.content, /25\/25/);
+  assert.deepEqual(payload.allowedMentions, { parse: [] });
+  assert.doesNotMatch(JSON.stringify(payload), /SECRET|@everyone|invalid payload/);
+  const { fields, footer } = payload.embeds[0];
+  assert.deepEqual(fields.map(field => field.name), voices.map(id => `Voice ID ${id}`));
+  assert.ok(fields.every(field => field.name.length <= 256 && field.value.length <= 1024));
+  assert.ok(fields.reduce((sum, field) => sum + field.name.length + field.value.length, footer.text.length) <= 6000);
+  f.actor.permissions = new PermissionsBitField();
+  await assert.rejects(f.run(), /permission/);
+});
+
+test('private destination checks still prevent unauthorized removals and restoration counts include untouched rows', async t => {
+  const f = fixture(t);
+  f.link();
+  f.values.sub = 'remove';
+  f.text.denied.add(ids.actor);
+  await assert.rejects(f.run(), /View Channel.*Manage Channels.*Manage Roles/);
+  assert.equal(store(f.db).link(ids.guild, ids.voice).enabled, 1);
+  f.text.denied.clear();
+  const db = store(f.db), link = db.link(ids.guild, ids.voice);
+  for (let i = 0; i < 55; i++) db.active(db.capture(link, String(300000000000000000n + BigInt(i))));
+  await f.run();
+  assert.match(f.events.at(-1)[1].content, /pending for 5 members/);
+  await f.reconcile();
+  assert.equal(db.links(ids.guild).length, 0);
+});

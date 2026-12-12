@@ -173,3 +173,56 @@ test('SDK public invitation nonce recovers an ambiguous send without another pub
   const recovered = await start('tictactoe', opponent, true, id);
   assert.match(recovered.content, /Invitation: https/); assert.equal(start.posts.length, 1);
 });
+
+test('picker explains missing, invalid and unnecessary opponent inputs before dispatching a game', async t => {
+  const start = world(t);
+  for (const game of ['tictactoe', 'connect4', 'battleship']) {
+    assert.match((await start(game)).content, /another server member.*opponent/);
+    assert.match((await start(game, actor)).content, /another server member/);
+  }
+  assert.match((await start('trivia', opponent)).content, /Clear .*opponent/);
+  assert.match((await start('unknown')).content, /\/game start.*Trivia/);
+  assert.equal(start.posts.length, 0);
+  assert.ok(start.calls.every(([type]) => type === 'ack'));
+  const puzzle = await start('daily');
+  assert.match(puzzle.embeds[0].title, /Daily scramble/);
+  assert.equal(start.ctx.db.prepare('SELECT COUNT(*) AS n FROM daily_scramble_progress').get().n, 0);
+});
+
+test('SDK adventure buttons advance the original ephemeral response through the configured dispatcher', async t => {
+  const { ButtonInteraction } = require('discord.js');
+  const start = world(t), { client, ctx, channel } = start;
+  const author = { id: bot, username: 'Zetacord', discriminator: '0', bot: true };
+  const member = { user: { id: actor, username: 'Member', discriminator: '0' }, roles: [], permissions: '0' };
+  const base = { application_id: bot, token: 'fixture', version: 1, entitlements: [],
+    authorizing_integration_owners: { 0: guildId }, guild_id: guildId, locale: 'en-US',
+    channel: { id: channel.id, type: 0, name: 'games' }, member };
+  const history = [];
+  client.rest.post = async (route, { body }) => {
+    assert.match(route, /\/interactions\//);
+    history.push(JSON.parse(JSON.stringify(body)));
+  };
+  const invocation = new ChatInputCommandInteraction(client, { ...base, type: 2, id: '100000000000000701',
+    data: { name: 'arcade', id: '100000000000000700', type: 1, options: [{ type: 1, name: 'adventure', options: [] }] } });
+  await handleInteraction(invocation, ctx);
+  const initial = history[0].data;
+  assert.equal(initial.flags, MessageFlags.Ephemeral);
+  assert.match(initial.content, /1\/3/);
+  let message = { ...initial, id: '100000000000000702', type: 0, author, channel_id: channel.id,
+    guild_id: guildId, timestamp: new Date().toISOString(), attachments: [], mentions: [], mention_roles: [] };
+  for (const [index, route] of ['woods', 'help', 'climb'].entries()) {
+    const chosen = message.components[0].components.find(b => b.custom_id.endsWith(':' + route));
+    assert.equal(chosen.disabled, false);
+    const interaction = new ButtonInteraction(client, { ...base, type: 3, id: String(100000000000000703n + BigInt(index)),
+      message, data: { component_type: 2, custom_id: chosen.custom_id } });
+    await handleInteraction(interaction, ctx);
+    const update = history.at(-1);
+    assert.equal(update.type, 7, JSON.stringify(update.data));
+    assert.deepEqual(update.data.allowed_mentions.parse, []);
+    message = { ...message, ...update.data };
+  }
+  assert.match(message.content, /Journey complete/);
+  assert.equal(message.flags, MessageFlags.Ephemeral);
+  assert.deepEqual(message.components, []);
+  assert.equal(ctx.db.prepare('SELECT adventures_completed FROM arcade_players').get().adventures_completed, 1);
+});

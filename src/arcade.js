@@ -1,11 +1,11 @@
-const { SlashCommandBuilder, MessageFlags } = require('discord.js');
+const { SlashCommandBuilder, MessageFlags, ComponentType, PermissionFlagsBits } = require('discord.js');
 const store = require('./arcade/store');
 const catalog = require('./arcade/catalog');
 const careers = require('./arcade/careers');
-const { items, crops, rods, locations, species, achievements } = catalog;
+const view = require('./arcade/view');
+const { publicCard } = require('./arcade/format');
+const { items, crops, locations, species } = catalog;
 const choices = entries => Object.entries(entries).map(([value, item]) => ({ name: item.name, value }));
-const itemName = id => items[id]?.name || (/^rod_[23]$/.test(id) ? rods[Number(id.slice(-1))].name : id);
-const time = at => `<t:${Math.ceil(at / 1000)}:R>`;
 const GUIDE = [
   '**Arcade guide**',
   '`/arcade start` gives a reed rod, three turnip seeds, and three pet food. Supplies are granted once per server.',
@@ -13,34 +13,10 @@ const GUIDE = [
   '`plant` uses a seed in one of three plots. Check `farm`, then `harvest` when ready. Crops stay ready until collected.',
   '`shop` lists seeds, pet food, and rods. Use the item ID with `buy`. Use `inventory` and `sell` for catches, crops, and ruins fragments.',
   '`adopt` a cat (60 coins), owl (80), or otter (80). `care` feeds or plays; `train` uses one pet food every 30 minutes. Healthy pets at training level 3 double catches and add an adventure supply.',
-  '`adventure` starts a three-choice journey. Repeat it with a choice from the current scene. Choices expire after 20 minutes; new journeys open every 30 minutes.',
+  '`adventure` starts a three-choice journey. Use the buttons or enter a choice. Each journey lasts 20 minutes and the next opens 30 minutes after you started.',
   '`jobs` shows careers. Choose with `job`, earn coins/XP with `shift`, and review an optional career-rank reset with `prestige`.',
   '`profile` and `achievements` show arcade progress. Arcade XP is separate from server chat XP. Coins use the server economy; no paid entry, wagering, or cash rewards.',
 ].join('\n');
-
-function showAdventure(a) {
-  if (!a) return 'No active adventure. Use `/arcade adventure` to start.';
-  if (a.expired) return 'This adventure has expired. Use `/arcade adventure` to start again when its cooldown ends.';
-  return `${a.text}\nSupplies: ${a.supplies} · Finds: ${a.finds} · Expires ${time(a.expiresAt)}\n` +
-    `Use \`/arcade adventure choice:${a.choices[0]}\` or \`choice:${a.choices[1]}\`.`;
-}
-function resultText(r) {
-  let text;
-  switch (r.action) {
-    case 'start': text = r.started ? 'Arcade started. Equipment: reed rod. Supplies: 3 turnip seeds and 3 pet food. Try `/arcade fish` or `/arcade plant`.' : 'You have already collected starter supplies. Use `/arcade profile` to check progress.'; break;
-    case 'buy': text = `Bought ${r.quantity} × ${itemName(r.item)} for ${r.cost} server coins.`; break;
-    case 'sell': text = `Sold ${r.quantity} × ${itemName(r.item)} for ${r.earned} server coins.`; break;
-    case 'fish': text = `Caught ${r.quantity} × ${itemName(r.item)} at ${locations[r.location].name}. Next cast ${time(r.availableAt)}.`; break;
-    case 'plant': text = `Planted ${itemName(r.crop)} in plot ${r.plot}. Ready ${time(r.readyAt)}.`; break;
-    case 'harvest': text = `Harvested ${r.gathered.map(g => `${g.quantity} × ${itemName(g.item)} (plot ${g.plot})`).join(', ')}.`; break;
-    case 'adopt': text = `Adopted a ${species[r.species].name.toLowerCase()} for ${r.cost} server coins. Use \`/arcade pet\` to check its needs.`; break;
-    case 'care': text = `${r.activity === 'feed' ? `Fed one ${itemName(r.food).toLowerCase()}` : 'Played with your pet'}. Hunger: ${r.hunger}/100 (higher is better) · Mood: ${r.mood}/100.`; break;
-    case 'train': text = `Pet training level: ${r.skill}/10. Used one pet food. Next training ${time(r.availableAt)}.`; break;
-    case 'adventure': text = r.state === 'completed' ? `${r.journal.join('\n')}\nJourney complete: ${r.earned} server coins and ${r.quantity} ruins fragments. Next journey ${time(r.availableAt)}.` : `${r.event ? `${r.event}\n` : ''}${showAdventure(r.adventure)}`; break;
-  }
-  if (r.achievements.length) text += `\nAchievements: ${r.achievements.map(a => `${a.name} (+${a.coins} coins)`).join(', ')}.`;
-  return `${text}\nServer coins: ${r.coins} · Arcade level ${r.level} · XP ${r.xp}`;
-}
 
 const data = new SlashCommandBuilder().setName('arcade').setDescription('Fishing, farming, pets, adventures, and careers').setDMPermission(false)
   .addSubcommand(s => s.setName('guide').setDescription('Read commands and game rules'))
@@ -83,8 +59,10 @@ const data = new SlashCommandBuilder().setName('arcade').setDescription('Fishing
   .addSubcommand(s => s.setName('prestige').setDescription('Review optional career prestige, then explicitly confirm')
     .addStringOption(o => o.setName('confirm').setDescription('Confirmation token from the prestige preview').setMinLength(24).setMaxLength(24)));
 
+const privateOptions = { flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } };
+
 async function execute(i, context, action) {
-  const reply = content => i.reply({ content, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+  const reply = payload => i.reply({ ...(typeof payload === 'string' ? { content: payload } : payload), ...privateOptions });
   if (!i.guildId) return reply('Arcade games are available in servers.');
   action ??= i.options.getSubcommand();
   const db = context.db, guild = i.guildId, user = i.user.id, now = Date.now();
@@ -97,30 +75,16 @@ async function execute(i, context, action) {
       const args = kind === 'choose' ? { career: i.options.getString('career', true) } : kind === 'shift' ? {} : { channel: i.channelId, ...(kind === 'prestige' ? { token } : {}) };
       return reply(careers.text(careers.perform(db, { guild, user, interaction: i.id, action: kind, args, now })));
     }
-    if (action === 'profile') {
-      const p = store.profile(db, guild, user, now);
-      return reply(`**Arcade profile**\nLevel ${p.level} · XP ${p.xp}/${p.nextXP}\nServer coins: ${p.coins}\n` +
-        `Rod: ${rods[p.rod].name} · Location: ${locations[p.fishing_location].name}\n` +
-        `Catches: ${p.fish_caught} · Fish discovered: ${p.discoveries.length}/9\nHarvested plots: ${p.crops_harvested} · Adventures: ${p.adventures_completed}\n` +
-        `Achievements: ${p.achievements.length}/${achievements.length}${p.started ? '' : '\nUse `/arcade start` to collect starter supplies.'}`);
-    }
-    if (action === 'inventory') {
-      const rows = store.inventory(db, guild, user);
-      return reply(`**Arcade inventory**\n${rows.length ? rows.map(r => `${r.item_id}: ${r.quantity} × ${r.name}${r.value ? ` · sell ${r.value} coins each` : ''}`).join('\n') : 'No arcade items. Use `/arcade start`.'}`);
-    }
-    if (action === 'shop') return reply(`**Arcade shop**\n${Object.entries(items).filter(([, v]) => v.price).map(([id, v]) => `${id}: ${v.price} coins · level ${v.level}`).join('\n')}\n` +
-      `${[2, 3].map(tier => `rod_${tier}: ${rods[tier].price} coins · level ${rods[tier].level} · requires tier ${tier - 1}`).join('\n')}\nBuy with \`/arcade buy\`. Each crop needs one seed: turnip 10 min, berry 30 min, moonflower 2 hr.`);
-    if (action === 'farm') return reply(`**Farm**\n${store.farm(db, guild, user, now).map(plot => `Plot ${plot.plot}: ${plot.crop ? `${itemName(plot.crop)} · ${plot.ready ? 'ready to harvest' : `ready ${time(plot.ready_at)}`}` : 'empty'}`).join('\n')}`);
+    if (action === 'profile') return reply(view.profile(store.profile(db, guild, user, now), now));
+    if (action === 'inventory') return reply(view.inventory(store.inventory(db, guild, user), store.profile(db, guild, user, now)));
+    if (action === 'shop') return reply(view.shop(store.profile(db, guild, user, now)));
+    if (action === 'farm') return reply(view.farm(store.farm(db, guild, user, now), now));
     if (action === 'pet') {
       const p = store.pet(db, guild, user, now);
-      return reply(p ? `**${species[p.species].name}**\nHunger: ${p.hunger}/100 (higher is better) · Mood: ${p.mood}/100\nTraining level: ${p.skill}/10\n` +
-        'Hunger falls 5/hour; mood falls 3/hour. Pets stay with you at zero. Feed and play to restore needs.\nAt training level 3 and hunger/mood 40+, your pet doubles catches and adds an adventure supply.' : 'No pet. Adopt a cat for 60 coins, owl for 80, or otter for 80 with `/arcade adopt`.');
+      const kibble = p && store.inventory(db, guild, user).find(row => row.item_id === 'kibble')?.quantity;
+      return reply(view.pet(p && { ...p, kibble: kibble ?? 0, at: now }, null, i.publicShortcut));
     }
-    if (action === 'achievements') {
-      const earned = new Set(store.profile(db, guild, user, now).achievements.map(a => a.achievement));
-      const conditions = { first_catch: 'Catch a fish', green_thumb: 'Harvest 3 plots', companion: 'Adopt a pet', pet_trainer: 'Train a pet to level 3', trailblazer: 'Complete 3 adventures', collector: 'Discover 4 fish species', level_five: 'Reach arcade level 5' };
-      return reply(`**Arcade achievements**\n${achievements.map(a => `${earned.has(a.id) ? 'Earned' : 'Open'} · ${a.name}: ${conditions[a.id]} · ${a.coins} coins`).join('\n')}`);
-    }
+    if (action === 'achievements') return reply(view.badges(store.profile(db, guild, user, now)));
     let args = {};
     if (action === 'buy' || action === 'sell') args = { item: i.options.getString('item', true), quantity: i.options.getInteger('quantity') ?? 1 };
     if (action === 'fish') args = { location: i.options.getString('location') };
@@ -128,11 +92,59 @@ async function execute(i, context, action) {
     if (action === 'adopt') args = { species: i.options.getString('species', true) };
     if (action === 'care') args = { activity: i.options.getString('activity', true), food: i.options.getString('food') ?? 'kibble' };
     if (action === 'adventure') args = { choice: i.options.getString('choice') };
-    return reply(resultText(store.perform(db, { guild, user, interaction: i.id, action, args, now })));
+    return reply(view.result(store.perform(db, { guild, user, interaction: i.id, action, args, now }), guild, user, i.publicShortcut));
   } catch (error) {
-    if (error instanceof store.InputError) return reply(error.message);
+    if (error instanceof store.InputError) {
+      if (i.publicShortcut && /balance|maximum|cap|full|stack|inventory|limit/i.test(error.message)) {
+        return reply('That action could not be completed right now. Run the slash command privately for details.');
+      }
+      return reply(error.message);
+    }
     throw error;
   }
 }
 
-module.exports = { startGame: (i, context) => execute(i, context, 'start'), init: careers.init, commands: [{ data, execute }] };
+async function component(i, context) {
+  if (!i.customId?.startsWith('arcade:trail:')) return false;
+  const reject = async content => { await i.reply({ content, ...privateOptions }); return true; };
+  const fields = /^arcade:trail:(\d{17,20}):(\d{17,20}):(\d{1,16}):([0-2]):([a-z]+)$/.exec(i.customId);
+  if (!fields || fields[1] !== i.guildId || i.guildId !== context.config.server.id || !i.isButton?.() ||
+      i.componentType !== ComponentType.Button || i.user.bot) return reject('Invalid adventure control. Open /arcade adventure.');
+  const [, guild, user, start, step, choice] = fields;
+  if (i.user.id !== user) return reject('Only the player who started this journey can choose. Start yours with /arcade adventure.');
+  const offered = i.message?.author?.bot && i.message.author.id === i.client?.user?.id &&
+    i.message.channelId === i.channelId && i.message.components?.some(row => row.type === ComponentType.ActionRow &&
+      row.components.some(button => button.type === ComponentType.Button && !button.disabled && button.customId === i.customId));
+  if (!offered) return reject('This choice is unavailable. Open /arcade adventure for the current scene.');
+  // Prefix games update a public post. Slash games keep their original private visibility.
+  const isPublic = !i.message.flags?.has(MessageFlags.Ephemeral);
+  if (isPublic &&
+      !i.memberPermissions?.has(i.channel?.isThread?.() ? PermissionFlagsBits.SendMessagesInThreads : PermissionFlagsBits.SendMessages))
+    return reject('You need permission to post here. Continue privately with /arcade adventure.');
+  const args = { choice, startedAt: Number(start), stage: Number(step) };
+  const now = Date.now();
+  try {
+    const result = store.perform(context.db, { guild, user, interaction: i.id, action: 'adventure', args, now });
+    // An old delivery retry must not replace a newer scene with an earlier receipt.
+    if (result.adventure) {
+      const current = store.adventure(context.db, guild, user, now);
+      if (!current || current.expired || current.startedAt !== args.startedAt || current.stage !== result.adventure.stage)
+        return reject('This scene has changed. Open /arcade adventure for the current choices.');
+    }
+    const response = view.result(result, guild, user, isPublic);
+    const payload = isPublic ? publicCard(response, i.appPermissions) : response;
+    await i.update({ embeds: [], ...payload, allowedMentions: { parse: [] } });
+    return true;
+  } catch (error) {
+    if (error instanceof store.InputError) {
+      if (isPublic && /expired/i.test(error.message)) {
+        await i.update({ content: error.message, embeds: [], components: [], allowedMentions: { parse: [] } });
+        return true;
+      }
+      return reject(error.message);
+    }
+    throw error;
+  }
+}
+
+module.exports = { component, startGame: (i, context) => execute(i, context, 'start'), init: careers.init, commands: [{ data, execute }] };

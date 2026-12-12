@@ -203,6 +203,7 @@ test('manual end reports pending uncertainty, then the scheduler completes its r
     async deferReply() { i.deferred = true; }, async editReply(data) { replies.push(data); }, async reply(data) { replies.push(data); } };
   const command = feature.commands.find(c => c.data.name === 'giveaway');
   await command.execute(i, { db }); assert.match(replies.at(-1).content, /Eligibility check pending/);
+  assert.match(replies.at(-1).content, /Automatic retry <t:\d+:R>/);
   assert.equal(store.giveaway(db, 'g', 'draw').round, 0);
   outcomes.alice = member('alice', ['123']);
   await feature.tick(bot, { db }, draws.job(db, 'g', 'draw').next_at);
@@ -220,6 +221,9 @@ test('message reroll helper checks fresh operator permissions and reuses the ver
     client: client(server), user: { id: 'staff' }, deferred: true, memberPermissions: new PermissionsBitField(0n) };
   const payload = await feature.rerollMessage(i, { db });
   assert.match(payload.content, /Draw 2/); assert.deepEqual(payload.allowedMentions, { parse: [] });
+  assert.match(payload.content, /Reroll excludes all previous winners/);
+  assert.match(payload.content, /Winner.*<@valid>/);
+  assert.doesNotMatch(payload.content, /<@past>/);
   assert.deepEqual(JSON.parse(store.giveaway(db, 'g', 'draw').winners), ['valid']);
   assert.deepEqual(server.seen, ['staff', 'valid']);
   await feature.rerollMessage(i, { db }); assert.equal(store.giveaway(db, 'g', 'draw').round, 2);

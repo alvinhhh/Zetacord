@@ -192,9 +192,64 @@ test('AFK notes are bounded, rate limited, and cleared by an author message', as
   await tools.message(m, w.context); await tools.message(m, w.context);
   assert.equal(w.replies.length, 1);
   assert.deepEqual(w.replies[0].allowedMentions.parse, []);
+  assert.doesNotMatch(w.replies[0].content, /@everyone/);
+  assert.match(w.replies[0].content, /Away.*<t:\d+:R>.*lunch/);
   await tools.message(w.message('return', 'back', 'user'), w.context);
   assert.equal(w.db.prepare('SELECT count(*) AS n FROM mt_afk').get().n, 0);
   assert.match(w.replies[1].content, /cleared/);
+});
+
+test('five long away reasons cannot overflow a reply or inject links and formatting', async t => {
+  const w = world(); t.after(() => w.db.close());
+  const m = w.message();
+  for (let n = 0; n < 5; n++) {
+    const id = String(400000000000000000n + BigInt(n));
+    m.mentions.users.set(id, w.member(id).user);
+    await command('afk').execute(w.interaction('set', { reason: '[fake](url) **bold** ' + '*'.repeat(179) }, id), w.context);
+  }
+  await tools.message(m, w.context);
+  const note = w.replies[0];
+  assert.equal(note.content.split('\n').length, 5);
+  assert.ok(note.content.length <= 2000);
+  assert.doesNotMatch(note.content, /\[fake\]\(url\)|\*\*bold\*\*/);
+  assert.equal(note.allowedMentions.repliedUser, false);
+});
+
+test('reminder confirmations and private pages distinguish retries, failures and current owner', async t => {
+  const w = world(); t.after(() => w.db.close());
+  const add = w.interaction('add', { text: 'Pick up **cake** @everyone', minutes: 5 });
+  await command('reminder').execute(add, w.context);
+  const row = w.db.prepare('SELECT * FROM mt_reminders').get();
+  const stamp = Math.ceil(row.due_ms / 1000);
+  assert.ok(add.responses[0].content.includes(`<t:${stamp}:F> (<t:${stamp}:R>)`));
+  assert.match(add.responses[0].content, /reminder cancel id:1/);
+  w.db.prepare("UPDATE mt_reminders SET attempts=1 WHERE id=1").run();
+  const insert = w.db.prepare("INSERT INTO mt_reminders(guild_id,user_id,body,due_ms,state) VALUES('guild',?,?,?,'failed')");
+  insert.run('other', 'private', 1);
+  for (let j = 1; j <= 12; j++) insert.run('user', 'Earlier reminder ' + j, j);
+  const list = w.interaction('list'); await command('reminder').execute(list, w.context);
+  const payload = list.responses[0];
+  assert.equal(list.deferred, true);
+  assert.match(payload.content, /Retry <t:\d+:F> \(<t:\d+:R>\)/);
+  assert.match(payload.content, /Delivery failed[\s\S]*reschedule/);
+  assert.doesNotMatch(payload.content, /private|@everyone|\*\*cake\*\*/);
+  assert.deepEqual(payload.allowedMentions.parse, []);
+  const click = { ...list, customId: payload.components[0].components[1].data.custom_id, isButton: () => true,
+    message: { flags: { has: () => true }, author: w.client.user }, async deferUpdate() {} };
+  await assert.rejects(tools.component({ ...click, user: w.members.get('other').user }, w.context), /unavailable/);
+  await tools.component(click, w.context);
+  assert.match(list.responses.at(-1).content, /Page 2\/2[\s\S]*Earlier reminder 12/);
+});
+
+test('escaped 1,000-character reminders remain complete and within Discord limits', async t => {
+  const w = world(); t.after(() => w.db.close());
+  const body = '*'.repeat(1000);
+  w.db.prepare("INSERT INTO mt_reminders(guild_id,user_id,body,due_ms) VALUES('guild','user',?,?)").run(body, Date.now() - 1);
+  await tools.tick(w.client, w.context);
+  assert.equal(w.dms[0].embeds[0].description, '\\*'.repeat(1000));
+  assert.ok(w.dms[0].content.length <= 2000);
+  assert.deepEqual(w.dms[0].allowedMentions.parse, []);
+  assert.equal(w.db.prepare('SELECT body FROM mt_reminders').get().body, '');
 });
 
 test('highlights require consent and fresh ViewChannel plus ReadMessageHistory; no content is copied', async () => {
@@ -268,6 +323,7 @@ test('starboard counts humans excluding author, serializes duplicate adds, and r
   await Promise.all([tools.reaction(w.r, w.members.get('user').user, w.context), tools.reaction(w.r, w.members.get('other').user, w.context)]);
   assert.equal(w.posts.filter(p => !p.edited).length, 1);
   assert.match(w.posts[0].content, /\*\*2\*\*/);
+  assert.match(w.posts[0].content, /stars · <https:\/\/discord.com\/channels\//);
   assert.equal(w.posts[0].content.includes('secret'), false);
   assert.equal(w.posts[0].embeds, undefined);
   w.voters.delete('other');
@@ -331,6 +387,8 @@ test('form delivery rechecks private staff access, retries, and erases delivered
   await tools.tick(w.client, w.context, now + 60001);
   assert.equal(w.posts.length, 1);
   assert.deepEqual(w.posts[0].allowedMentions.parse, []);
+  assert.match(w.posts[0].embeds[0].data.description, /private feedback/);
+  assert.doesNotMatch(w.posts[0].embeds[0].data.description, /@everyone/);
   assert.equal(w.db.prepare('SELECT body FROM mt_submissions').get().body, '');
 });
 
@@ -416,6 +474,9 @@ test('named counters coexist with the original slot and stop independently', asy
   const list = w.interaction('list', {}, 'admin', 'counter');
   await command('servertools').execute(list, w.context);
   assert.match(list.responses[0].content, /members:lobby · <#two>/);
+  assert.match(list.responses[0].content, /discordjs\/discord.js/);
+  assert.match(list.responses[0].content, /plain · Lobby · \{count\}/);
+  assert.deepEqual(list.responses[0].allowedMentions.parse, []);
   assert.equal(w.db.prepare('SELECT source FROM mt_counter_sources').get().source, 'discordjs/discord.js');
   await assert.rejects(run('set', { kind: 'github-stars', channel: 'external', source: 'https://example.org' }), /valid public source/);
   await run('remove', { kind: 'github-stars' });

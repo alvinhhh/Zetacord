@@ -1,5 +1,6 @@
 'use strict';
 const { ModerationError } = require('./core');
+const { when } = require('../administration/display');
 
 function init(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS moderation_history_clears (
@@ -25,6 +26,6 @@ function latest(db, guild, member) {
     WHERE guild=? AND member=? ORDER BY requested_at DESC, rowid DESC LIMIT 1`).get(guild, member);
   if (!row) return '';
   const result = row.removed === null ? 'outcome unconfirmed' : `${row.removed} removed`;
-  return `Latest history clear · ${row.moderator} · ${new Date(row.requested_at).toISOString()} · ${result}`;
+  return `Latest history clear · ${result} · <@${row.moderator}> · ${when(row.requested_at)}`;
 }
 module.exports = { init, clear, latest };

@@ -139,7 +139,14 @@ function normalize(action, args) {
     case 'plant': return { crop: args.crop, plot: args.plot };
     case 'adopt': return { species: args.species };
     case 'care': return { activity: args.activity, food: args.food ?? 'kibble' };
-    case 'adventure': return { choice: args.choice ?? null };
+    case 'adventure': {
+      const choice = args.choice ?? null;
+      // Slash commands reference the current scene. Buttons also bind the journey and stage.
+      if (args.startedAt === undefined && args.stage === undefined) return { choice };
+      check(integer(args.startedAt, 0, 8_000_000_000_000_000) && integer(args.stage, 0, scenes.length - 1) &&
+        scenes[args.stage].choices.includes(choice), 'Invalid adventure control. Open /arcade adventure.');
+      return { choice, startedAt: args.startedAt, stage: args.stage };
+    }
     default: check(false, 'Unknown arcade action.');
   }
 }
@@ -180,7 +187,7 @@ function perform(db, { guild, user, interaction, action, args = {}, now = Date.n
         check(integer(count, 1, LIMIT), `Choose a quantity from 1 to ${LIMIT}.`);
         changeItem(db, guild, user, item, -count);
         coins(db, guild, user, items[item].value * count);
-        result = { item, quantity: count, earned: items[item].value * count }; break;
+        result = { item, quantity: count, earned: items[item].value * count, remaining: quantity(db, guild, user, item) }; break;
       }
       case 'fish': {
         const location = options.location ?? p.fishing_location;
@@ -195,10 +202,10 @@ function perform(db, { guild, user, interaction, action, args = {}, now = Date.n
         const companion = pet(db, guild, user, now);
         const count = healthy(companion) && companion.skill >= 3 ? 2 : 1;
         changeItem(db, guild, user, item, count);
-        db.prepare('INSERT OR IGNORE INTO arcade_discoveries VALUES (?,?,?)').run(guild, user, item);
+        const discovery = db.prepare('INSERT OR IGNORE INTO arcade_discoveries VALUES (?,?,?)').run(guild, user, item);
         db.prepare('UPDATE arcade_players SET fish_caught=fish_caught+?,last_fish=?,fishing_location=? WHERE guild_id=? AND user_id=?').run(count, now, location, guild, user);
         xp(db, guild, user, 12);
-        result = { item, quantity: count, location, availableAt: now + MINUTE }; break;
+        result = { item, quantity: count, location, discovered: Boolean(discovery.changes), availableAt: now + MINUTE }; break;
       }
       case 'plant': {
         const { crop, plot } = options;
@@ -266,17 +273,25 @@ function perform(db, { guild, user, interaction, action, args = {}, now = Date.n
         xp(db, guild, user, 20);
         result = { skill: companion.skill + 1, availableAt: now + 30 * MINUTE }; break;
       }
-      case 'adventure': result = advanceAdventure(db, guild, user, p, options.choice, now, roll); break;
+      case 'adventure': result = advanceAdventure(db, guild, user, p, options, now, roll); break;
     }
     const awarded = awardAchievements(db, guild, user, now);
     const final = player(db, guild, user);
+    // Snapshot the displayed totals with the receipt so a retry never borrows later progress.
+    if (['adopt', 'care', 'train'].includes(action)) {
+      const { species, hunger, mood, skill, train_at, play_at } = pet(db, guild, user, now);
+      result.pet = { species, hunger, mood, skill, train_at, play_at, kibble: quantity(db, guild, user, 'kibble'), at: now };
+    }
     return { action, ...result, achievements: awarded, coins: economy.member(db, guild, user).coins,
-      coinDelta: economy.member(db, guild, user).coins - beforeCoins, xp: final.xp, level: level(final.xp) };
+      coinDelta: economy.member(db, guild, user).coins - beforeCoins, xp: final.xp, xpGain: final.xp - p.xp,
+      level: level(final.xp), rod: final.rod };
   });
 }
 
-function advanceAdventure(db, guild, user, p, choice, now, roll) {
+function advanceAdventure(db, guild, user, p, { choice, startedAt, stage }, now, roll) {
   let row = db.prepare('SELECT * FROM arcade_adventures WHERE guild_id=? AND user_id=?').get(guild, user);
+  if (startedAt !== undefined) check(row?.started_at === startedAt && row.stage === stage,
+    'This scene has changed. Open /arcade adventure for the current choices.');
   if (choice === null) {
     if (row && now < row.expires_at) return { state: 'active', adventure: adventure(db, guild, user, now) };
     cooldown(p.last_adventure, 30 * MINUTE, now, 'Adventure');

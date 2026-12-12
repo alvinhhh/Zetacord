@@ -1,6 +1,7 @@
 const { ChannelType } = require('discord.js');
 const { request } = require('../feeds/providers');
 const { fail } = require('./store');
+const { clip } = require('../engagement/display');
 const labels = {
   members: 'Members',
   humans: 'People',
@@ -32,8 +33,15 @@ function validateSource(kind, source, env = process.env) {
     if (source) fail('This counter uses Discord data. Leave source empty.');
     return;
   }
-  if (typeof source !== 'string' || source.length > 150 || !sourcePatterns[kind].test(source))
-    fail('Enter a valid public source ID or handle for this counter.');
+  if (typeof source !== 'string' || source.length > 150 || !sourcePatterns[kind].test(source)) {
+    const hints = {
+      'github-stars': 'Use `owner/repository` without the GitHub URL.',
+      'steam-players': 'Enter the numeric Steam app ID, such as `440`.',
+      'bluesky-followers': 'Enter a handle without @, such as `name.bsky.social`.',
+      'youtube-subs': 'Enter the 24-character YouTube channel ID beginning with `UC`.',
+    };
+    fail(`Enter a valid public source for ${labels[kind]}. ${hints[kind]}`);
+  }
   if (kind === 'youtube-subs' && !env.YOUTUBE_DATA_API_KEY) fail('Configure YOUTUBE_DATA_API_KEY for subscriber counts.');
 }
 function counterKey(kind, slot) {
@@ -100,6 +108,6 @@ function counterName(kind, value, style) {
           notation: notation === 'compact' ? 'compact' : 'standard',
           maximumFractionDigits: 1,
         }).format(value);
-  return (style?.template || labels[kind] + ': {count}').replaceAll('{count}', count).slice(0, 100);
+  return clip((style?.template || labels[kind] + ': {count}').replaceAll('{count}', count), 100);
 }
 module.exports = { choices, metric, counterName, counterKey, validateSource, externalMetric };

@@ -46,6 +46,11 @@ Open `/help` in the server. For a local check without Discord credentials, run `
 | `/tictactoe opponent` | Invite another member to a public board. They have five minutes to accept. Players take turns choosing squares for up to fifteen minutes. |
 | `/trivia` | Answer three multiple-choice questions privately and see your score. A round stays open for ten minutes. |
 | `/daily` | Unscramble the word from its letters and clue. Submit privately with `/daily guess`. Everyone gets the same puzzle until midnight UTC. |
+| `/wordle` | Play the shared daily 5-letter Wordle or unlimited practice rounds with a rendered PNG board + keyboard, private guesses, streaks, and spoiler-free sharing. |
+| `/boardgame` | Challenge a member to rendered Connect 4 or Battleship (private fleet & radar PNGs) with optional server-coin wagers. |
+| `/cards`, `/poker` | Play multiplayer Blackjack, Uno (private hands), or Texas Hold’em poker (private hole cards & side pots) with server-coin tables. |
+| `/party` | Host Mafia / Werewolf or Spyfall with private role/location cards, night actions, and voting. |
+| `/musicquiz` | Guess the song title and artist from YouTube, Spotify, or Apple Music playlists in voice — accepts close typos and similar names. |
 | `/roll`, `/coinflip`, `/choose` | Roll up to 20 dice, flip a coin, or pick from a list. Set `share` to post the result to the channel. |
 
 Use `/game start` to launch trivia, invite a tic-tac-toe opponent, solve the daily word scramble, collect arcade supplies or open a creature capsule. Solo starts reply privately. Tic-tac-toe posts an invitation in the current channel.

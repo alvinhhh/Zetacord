@@ -1,6 +1,6 @@
 # Slash commands
 
-90 top-level commands with 306 callable command paths. Angle brackets indicate required arguments. Square brackets indicate optional arguments. The Discord command picker shows available values.
+96 top-level commands with 327 callable command paths. Angle brackets indicate required arguments. Square brackets indicate optional arguments. The Discord command picker shows available values.
 
 ## General
 
@@ -225,6 +225,14 @@
 | `/arena select <id>` | Select a character you currently own |
 | `/arena status` | Show your current or most recent arena match |
 | `/arena train` | Train the selected character once per hour |
+| `/boardgame battleship <opponent> [wager]` | Challenge a member to Battleship with private fleet boards |
+| `/boardgame claim` | Collect wager coins held above the coin balance cap |
+| `/boardgame connect4 <opponent> [wager]` | Challenge a member to Connect 4 |
+| `/boardgame resume [match-id]` | Repost your active Connect 4 or Battleship board in this channel |
+| `/boardgame stats [member]` | Show Connect 4 and Battleship records |
+| `/cards blackjack [bet]` | Open a multiplayer Blackjack table (1–5 players) |
+| `/cards resume [table-id]` | Repost an active Blackjack or Uno table if its message failed or was deleted |
+| `/cards uno [max-players]` | Open a multiplayer Uno table with private hands (2–6 players) |
 | `/choose <choices> [share]` | Pick one option at random |
 | `/coinflip [share]` | Flip a coin |
 | `/collection add <id> <name> <series> <pool>` | Add a server character (Manage Server) |
@@ -264,9 +272,17 @@
 | `/market collect <asset>` | Move available coins or items to your account |
 | `/market list [page]` | Browse active listings |
 | `/market sell <item> <quantity> <price> [kind] [hours]` | List arcade items at a fixed price or auction the stack |
+| `/party mafia` | Open a Mafia / Werewolf lobby (4–12 players) |
+| `/party spyfall [minutes]` | Open a Spyfall lobby (3–10 players) |
+| `/poker resume [table-id]` | Repost an active poker table if its message failed or was deleted |
+| `/poker start [buyin] [small-blind]` | Open a 2–6 player Texas Hold’em table |
 | `/roll [sides] [count] [share]` | Roll dice |
 | `/tictactoe <opponent>` | Invite a member to play tic-tac-toe |
 | `/trivia` | Play a private three-question quiz |
+| `/wordle guess <word> [mode]` | Submit a 5-letter Wordle guess privately |
+| `/wordle play [mode]` | Open your Wordle board privately |
+| `/wordle share [mode]` | Post your spoiler-free Wordle grid in this channel |
+| `/wordle stats [member]` | Show Wordle statistics and guess distribution |
 
 ## Music
 
@@ -285,23 +301,28 @@
 | `/music move <number> <to>` | Move a queued track |
 | `/music now` | Show the current track |
 | `/music pause` | Pause playback |
-| `/music play <query>` | Play or queue a track or playlist |
+| `/music play <query> [source]` | Play or queue a track or playlist |
 | `/music playlist add <list> <query>` | Save a search, link or library track |
 | `/music playlist delete <list>` | Delete this playlist |
 | `/music playlist list` | List your playlists |
 | `/music playlist play <list>` | Queue this playlist |
 | `/music playlist remove <list> <position>` | Remove a saved track |
 | `/music playlist show <list>` | Show saved tracks |
-| `/music playtop <query>` | Queue music at the front |
+| `/music playtop <query> [source]` | Queue music at the front |
 | `/music queue [number]` | View the queue |
 | `/music remove <number>` | Remove a queued track |
 | `/music resume` | Resume playback |
-| `/music search <query>` | Search the music provider |
+| `/music search <query> [source]` | Search the music provider |
 | `/music seek <number>` | Seek to a time in seconds |
 | `/music shuffle` | Shuffle the queue |
 | `/music skip` | Skip or vote to skip |
 | `/music skipto <number>` | Skip to a queue position |
 | `/music volume [number]` | Set playback volume |
+| `/musicquiz guess <answer>` | Submit a guess for the active music quiz round |
+| `/musicquiz leaderboard` | Show the server Music Quiz leaderboard |
+| `/musicquiz skip` | Vote or force-skip the current quiz clip |
+| `/musicquiz start <playlist> [rounds] [seconds]` | Start a music quiz in your voice channel |
+| `/musicquiz stop` | End the active music quiz |
 
 ## Member tools
 

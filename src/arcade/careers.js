@@ -3,6 +3,7 @@ const { randomBytes } = require('node:crypto');
 const economy = require('../engagement/store');
 const arcade = require('./store');
 const { HOUR } = require('./catalog');
+const { bar, number, time } = require('./format');
 const { requireValue: check, MAX } = economy;
 const SHIFT_MS = HOUR / 2, CONFIRM_MS = 5 * 60000, PRESTIGE_MAX = 5, CYCLE_MAX = 25;
 const jobs = Object.freeze({
@@ -92,23 +93,43 @@ function perform(db, { guild, user, interaction, action, args = {}, now = Date.n
     }
     // Preview is a read of eligible progress plus a confirmation token, never a reward action.
     const awarded = action === 'preview' || action === 'prestige' ? [] : arcade.awardAchievements(db, guild, user, now);
-    return { action, ...result, achievements: awarded, profile: profile(db, guild, user), coins: economy.member(db, guild, user).coins,
+    return { action, ...result, at: now, achievements: awarded, profile: profile(db, guild, user), coins: economy.member(db, guild, user).coins,
       coinDelta: economy.member(db, guild, user).coins - beforeCoins, xpGain: action === 'shift' ? (db.prepare('SELECT xp FROM arcade_players WHERE guild_id=? AND user_id=?').get(guild, user)?.xp ?? 0) - beforeXP : 0 };
   });
 }
+function progress(p, now) {
+  const next = ranks[p.tier + 1];
+  const left = next && next.shifts - p.cycle_shifts;
+  const advancement = next ? `${left} more shift${left === 1 ? '' : 's'} to **${next.name}** · ${payout({ ...p, cycle_shifts: next.shifts })} coins per shift` :
+    p.canPrestige ? 'Master rank · Review the reset and bonus with \`/arcade prestige\`.' : 'Maximum rank and prestige reached.';
+  const ready = p.availableAt === null || p.availableAt <= now;
+  return [`**${p.job}** · ${p.rank} · Prestige ${p.prestige}/${PRESTIGE_MAX}`,
+    `${bar(p.cycle_shifts, CYCLE_MAX)} ${p.cycle_shifts}/${CYCLE_MAX} this cycle · ${number(p.total_shifts)} lifetime`,
+    advancement, `Next shift · ${p.payout} coins · ${ready ? 'Ready with \`/arcade shift\`' : time(p.availableAt)}`].join('\n');
+}
 function describe(db, guild, user, now = Date.now()) {
   const p = profile(db, guild, user);
-  return '**Careers**\n' + Object.entries(jobs).map(([id, job]) => `${id}: ${job.name}`).join('\n') +
-    '\nChoose with `/arcade job`. All careers have the same pay; switching preserves progress and cooldown. Shifts take a 30-minute cooldown and grant up to 10 arcade XP.\n' +
-    (p ? `${p.job} · ${p.rank}\nCycle shifts: ${p.cycle_shifts}/25 · Lifetime: ${p.total_shifts}\nPrestige ${p.prestige}/5 · Next shift: ${p.payout} coins${p.availableAt === null || p.availableAt <= now ? ' · Ready' : ` · <t:${Math.ceil(p.availableAt / 1000)}:R>`}\n${p.nextRankAt === null ? 'Master rank reached.' : `Next rank at ${p.nextRankAt} cycle shifts.`}${p.canPrestige ? '\nPrestige available. Use `/arcade prestige` to review its effects.' : ''}` : 'No career selected.') +
-    '\nRanks advance at 5, 12, 20 and 25 shifts. Prestige resets only cycle shifts/rank and adds +2 future shift coins, up to prestige 5. Pay caps at 60 coins; `/economy work` remains separate.';
+  return ['**Careers**', p ? progress(p, now) : 'No career selected. Choose with \`/arcade job\` to earn 30 coins per shift.',
+    '', Object.entries(jobs).map(([id, job]) => `\`${id}\` · ${job.name}`).join('\n'),
+    'All careers pay equally. Switching keeps rank and cooldown. Each shift grants up to 10 arcade XP every 30 minutes.',
+    '', '**Ranks** · Practiced 5 · Specialist 12 · Lead 20 · Master 25',
+    'Prestige resets cycle shifts and rank. Each prestige adds 2 coins per shift, up to 5 prestiges and 60 coins. \`/economy work\` has a separate cooldown.'].join('\n');
 }
 function text(result) {
-  const p = result.profile, rewards = result.achievements.length ? `\nAchievements: ${result.achievements.map(a => `${a.name} (+${a.coins} coins)`).join(', ')}.` : '';
-  if (result.action === 'preview') return `**Confirm career prestige**\nPrestige ${p.prestige} → ${p.prestige + 1}. Reset current-cycle shifts ${p.cycle_shifts} → 0 and rank ${p.rank} → Trainee.\n` +
-    `Keep your career, lifetime shifts, current shift cooldown, coins, arcade/chat XP, items, pets, plots, achievements and roles.\nPermanent benefit: +2 coins per future shift, within the 60-coin cap. Next shift pay drops from ${result.previousPayout} to ${result.resetPayout} while you rebuild rank.\n` +
-    `Confirm in this channel with \`/arcade prestige confirm:${result.token}\` before <t:${Math.ceil(result.expires / 1000)}:R>. A new preview, shift or career change invalidates this token.`;
-  const heading = result.action === 'choose' ? `${result.changed ? 'Selected' : 'Kept'} ${p.job}.` : result.action === 'shift' ? `${result.report}\nEarned ${result.earned} server coins and ${result.xpGain} arcade XP.${result.promoted ? ` Advanced to ${p.rank}.` : ''}` : `Career prestige is now ${p.prestige}/5. Cycle shifts reset; permanent shift bonus +${p.prestige * 2} coins.`;
-  return `${heading}\n${p.rank} · Cycle shifts ${p.cycle_shifts}/25 · Lifetime ${p.total_shifts}\nNext shift reward ${p.payout} coins${p.availableAt === null ? '' : ` · Available <t:${Math.ceil(p.availableAt / 1000)}:R>`}${rewards}\nServer coins: ${result.coins}`;
+  const p = result.profile;
+  if (result.action === 'preview') return [
+    '**Confirm career prestige**',
+    `Prestige ${p.prestige} → ${p.prestige + 1} · ${p.rank} → Trainee · ${p.cycle_shifts} → 0 cycle shifts`,
+    `**Next shift pay drops from ${result.previousPayout} to ${result.resetPayout} coins** while you rebuild rank.`,
+    'Permanent bonus · +2 coins per future shift, up to 60 coins.',
+    'Keep your career, lifetime shifts, shift cooldown, coins, XP, items, pets, plots, achievements and roles.',
+    '', `Confirm here before ${time(result.expires)} with \`/arcade prestige confirm:${result.token}\`.`,
+    'A new preview, shift or career change invalidates this token.',
+  ].join('\n');
+  const heading = result.action === 'choose' ? (result.changed ? 'Career selected.' : 'Career unchanged.') :
+    result.action === 'shift' ? `${result.report}\nEarned ${result.earned} server coins and ${result.xpGain} arcade XP.${result.promoted ? ` **Promoted to ${p.rank}.**` : ''}` :
+      `Prestige complete · Permanent shift bonus +${p.prestige * 2} coins.`;
+  const rewards = result.achievements.map(a => `${a.name} (+${a.coins} coins)`);
+  return [heading, progress(p, result.at), ...rewards, `Balance · ${number(result.coins)} server coins`].join('\n');
 }
 module.exports = { init, jobs, ranks, profile, payout, perform, describe, text, SHIFT_MS, CONFIRM_MS, PRESTIGE_MAX };

@@ -32,6 +32,26 @@ function fixture(t, path = ':memory:') {
 }
 const counter = (scope = 'member') => ({ steps: [{ increment: { scope, key: 'visits' } }, { say: `{var.${scope}.visits}` }] });
 function variables(db) { return db.prepare('SELECT * FROM macro_variables ORDER BY guild,macro,scope,subject,key').all(); }
+test('macro setup errors identify the step and required operand count', () => {
+  assert.throws(() => validate({ steps: [{ say: 'ok' }, { say: { math: 'round', values: [1, 2] } }] }), /steps\[1\].*round.*one item.*values/);
+  assert.throws(() => parse('{"secret": "PRIVATE",}'), error => /JSON.*double quotes/.test(error.message) && !error.message.includes('PRIVATE'));
+});
+test('macro listings and rejections reflect a personal relative cooldown without leaking restricted macros', async t => {
+  const f = fixture(t); f.values.sub = 'list'; await f.command();
+  assert.match(f.events.at(-1)[1].content, /macro set/);
+  f.save('fresh', { ...counter(), cooldownSeconds: 3600 });
+  f.save('restricted', { ...counter(), roles: [ids.role] });
+  Object.assign(f.values, { sub: 'run', name: 'fresh' }); await f.command();
+  const timer = f.db.prepare('SELECT next_ms FROM macro_cooldowns WHERE user=?').get(ids.a);
+  const stamp = `<t:${Math.ceil(timer.next_ms / 1000)}:R>`;
+  await assert.rejects(f.command(), error => error.message.includes(stamp));
+  f.values.sub = 'list'; await f.command();
+  assert.ok(f.events.at(-1)[1].content.includes(stamp));
+  assert.doesNotMatch(f.events.at(-1)[1].content, /restricted/);
+  f.interaction.user = f.members.get(ids.b).user; await f.command();
+  assert.doesNotMatch(f.events.at(-1)[1].content, /<t:|restricted/);
+  assert.match(f.events.at(-1)[1].content, /3,600s cooldown/);
+});
 test('macro slash schema supports ordinary invocation and Manage Server authoring subcommands', () => {
   const schema = feature.commands[0].data.toJSON(); assert.equal(schema.dm_permission, false); assert.equal(schema.default_member_permissions, undefined);
   assert.deepEqual(schema.options.map(s => s.name), ['run', 'list', 'set', 'show', 'remove']);

@@ -24,7 +24,7 @@ function weekdays(value) {
 }
 function normalize(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !['time', 'timezone', 'weekdays'].includes(key))) fail('Invalid calendar schedule.');
-  if (typeof value.time !== 'string' || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value.time)) fail('Use a 24-hour time in HH:MM format.');
+  if (typeof value.time !== 'string' || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value.time)) fail('Use 24-hour HH:MM for `time`, such as `09:00` or `17:30`.');
   if (typeof value.timezone !== 'string' || !value.timezone || value.timezone.length > 100 || /^[+-]/.test(value.timezone)) fail('Enter an IANA timezone such as America/Los_Angeles or UTC.');
   const timezone = formatter(value.timezone).resolvedOptions().timeZone;
   const selected = value.weekdays ?? [1, 2, 3, 4, 5, 6, 7];

@@ -27,6 +27,9 @@ function act(db, row, user, action, now) {
     report = `${mine.name} used ${abilities[action]} for ${damage} damage${absorbed ? ` (${absorbed} warded)` : ''}.`;
   }
   const turns = row.turns + 1;
+  // Persist a short history with the same versioned move. Older boards only have result.
+  const history = state.log ?? (row.turns && row.result ? [{ turn: row.turns, report: row.result }] : []);
+  state.log = [...history.slice(-2), { turn: turns, report }];
   const changed = db.prepare('UPDATE arena_matches SET combat=?,turns=?,next_user=?,version=version+1,expires=?,result=? WHERE id=? AND version=? AND state=\'active\'').run(JSON.stringify(state), turns, opponent, Math.min(now + TURN_MS, row.created + MATCH_MS), report, row.id, row.version);
   if (!changed.changes) fail('This arena turn has already changed.');
   row = match(db, row.id);

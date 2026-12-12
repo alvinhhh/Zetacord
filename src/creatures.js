@@ -3,6 +3,7 @@
 const { randomInt } = require('node:crypto');
 const { SlashCommandBuilder, MessageFlags } = require('discord.js');
 
+const { number, time, bar } = require('./arcade/format');
 const COOLDOWN = 30 * 60 * 1000;
 const MAX_COPIES = 1_000_000;
 const MAX_ESSENCE = 1_000_000_000;
@@ -69,7 +70,8 @@ function draw(db, request, roll) {
   requireValue(copies < MAX_COPIES, 'This creature stack is full. Release duplicates before opening another capsule.');
   setQuantity(db, guild, user, chosen.id, copies + 1);
   db.prepare('UPDATE creature_players SET last_draw=?,draws=draws+1 WHERE guild_id=? AND user_id=?').run(now, guild, user);
-  return { ok: true, action: 'draw', species: chosen.id, copies: copies + 1, availableAt: now + COOLDOWN };
+  const known = db.prepare('SELECT COUNT(*) AS n FROM creature_inventory WHERE guild_id=? AND user_id=?').get(guild, user).n;
+  return { ok: true, action: 'draw', species: chosen.id, copies: copies + 1, availableAt: now + COOLDOWN, known, essence: current.essence };
 }
 function release(db, request) {
   const { guild, user, species: id, count } = request; const chosen = byId.get(id);
@@ -121,12 +123,52 @@ function perform(db, input, roll = randomInt) {
     db.exec('COMMIT'); return result;
   } catch (error) { db.exec('ROLLBACK'); throw error; }
 }
-function resultText(result) {
-  if (!result.ok) return result.message;
-  const name = byId.get(result.species).name;
-  if (result.action === 'draw') return `Capsule opened: **${name}** (${byId.get(result.species).rarity}).\nCopies: ${result.copies}\nNext capsule: <t:${Math.ceil(result.availableAt / 1000)}:R>.`;
-  if (result.action === 'release') return `Released ${result.count} duplicate ${name}.\nCopies: ${result.copies} · Essence: ${result.essence}`;
-  return `Evolved ${name} into **${byId.get(result.evolved).name}** (${byId.get(result.evolved).rarity}).\nUsed two duplicate copies and two essence; one original remains.\nEvolved copies: ${result.evolvedCopies} · Essence: ${result.essence}`;
+const colors = { Common: 0x288b79, Rare: 0x4976ca, Mythic: 0xb36cd7 };
+const dex = known => `${bar(known, species.length, species.length)} ${known}/${species.length} species`;
+
+function recipe(item, copies, essence) {
+  const next = byId.get(evolution[item.id]);
+  if (!next) return copies > 1 ? `${number(copies - 1)} spare · \`/creature release\` for 1 essence each` : 'Last copy protected.';
+  const needs = [];
+  if (copies < 3) needs.push(`${3 - copies} more ${item.name}`);
+  if (essence < 2) needs.push(`${2 - essence} more essence`);
+  return `${item.name} → ${next.name} · ` + (needs.length ? `Need ${needs.join(' and ')}.` :
+    `Ready · \`/creature evolve species:${item.id}\``);
+}
+function resultCard(result, isPublic = false) {
+  if (!result.ok) return { content: result.message };
+  const item = byId.get(result.species);
+  if (result.action === 'draw') {
+    const fields = [{ name: `${item.rarity} · ${100 * item.weight / totalWeight}% draw chance`, value: item.description }];
+    if (!isPublic && result.known !== undefined) fields.push({ name: 'Creature dex', value: `${dex(result.known)} · ${number(result.essence)} essence` });
+    fields.push({ name: 'Next step', value: isPublic || result.essence === undefined ? 'View copies with \`/creature collection\`.' : recipe(item, result.copies, result.essence) });
+    const copyLabel = result.copies === 1 ? 'New species' : isPublic ? 'Duplicate copy' : `Copy ${number(result.copies)}`;
+    return { content: `Capsule opened: **${item.name}** · ${copyLabel}\nNext capsule: ${time(result.availableAt)}.`,
+      embeds: [{ color: colors[item.rarity], fields }] };
+  }
+  if (result.action === 'release') return { content: `Released ${number(result.count)} × ${item.name} · +${number(result.count)} essence\n` +
+    `${number(result.copies)} remaining · ${number(result.essence)} essence total\n${recipe(item, result.copies, result.essence)}` };
+  const evolved = byId.get(result.evolved);
+  return { content: `Evolved **${item.name} → ${evolved.name}** · ${evolved.rarity}\nUsed 2 duplicates and 2 essence.`,
+    embeds: [{ color: colors[evolved.rarity], description: evolved.description,
+      fields: [{ name: 'After evolution', value: `${number(result.copies)} × ${item.name} · ${number(result.evolvedCopies)} × ${evolved.name} · ${number(result.essence)} essence` }] }] };
+}
+function collectionCard(current, now) {
+  const copies = new Map(current.creatures.map(row => [row.species_id, row.quantity]));
+  const ready = current.last_draw === null || now >= current.last_draw + COOLDOWN;
+  const timer = ready ? 'Capsule ready · \`/creature draw\`' : `Next capsule: ${time(current.last_draw + COOLDOWN)}`;
+  const fields = ['Common', 'Rare', 'Mythic'].map(rarity => {
+    const group = species.filter(item => item.rarity === rarity);
+    const owned = group.filter(item => copies.has(item.id));
+    return { name: `${rarity} · ${owned.length}/${group.length}`, value: group.map(item =>
+      `${copies.has(item.id) ? `**${item.name}** × ${number(copies.get(item.id))}` : `○ ${item.name}`}${!item.weight ? ' · Evolution only' : ''}`).join('\n') };
+  });
+  const recipes = species.filter(item => evolution[item.id] && copies.has(item.id))
+    .map(item => recipe(item, copies.get(item.id), current.essence));
+  if (recipes.length) fields.push({ name: 'Evolution · 2 duplicates + 2 essence', value: recipes.join('\n') });
+  if (current.creatures.some(row => row.quantity > 1)) fields.push({ name: 'Spare copies', value: 'Use \`/creature release\` for 1 essence each. Keep 2 duplicates for each evolution.' });
+  return { content: `**Creature collection** · ${dex(copies.size)}\n${number(current.draws)} capsules · ${number(current.essence)} essence · ${timer}`,
+    embeds: [{ color: colors.Rare, fields }] };
 }
 const guide = `**Creature capsules**\nOpen one free capsule every 30 minutes with /creature draw.\n` +
   `Draw odds: Common 85% · Rare 13% · Mythic 2%.\n` +
@@ -144,22 +186,16 @@ const data = new SlashCommandBuilder().setName('creature').setDescription('Colle
     .addStringOption(option => option.setName('species').setDescription('Creature to evolve').setRequired(true).addChoices(...Object.keys(evolution).map(id => ({ name: byId.get(id).name, value: id })))))
   .addSubcommand(sub => sub.setName('guide').setDescription('Read capsule odds and evolution recipes'));
 async function execute(i, c, action) {
-  const send = content => i.reply({ content, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+  const send = payload => i.reply({ ...(typeof payload === 'string' ? { content: payload } : payload), flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
   if (!i.guildId || i.guildId !== c.config.server?.id || i.user.bot) return send('Use this command as a member of the configured server.');
   action ??= i.options.getSubcommand();
   if (action === 'guide') return send(guide);
-  if (action === 'collection') {
-    const current = collect(c.db, i.guildId, i.user.id);
-    const ready = current.last_draw === null || Date.now() >= current.last_draw + COOLDOWN;
-    return send(`**Creature collection**\nCapsules opened: ${current.draws} · Essence: ${current.essence}\n` +
-      (current.creatures.map(row => { const item = byId.get(row.species_id); return `${item?.name || row.species_id} · ${item?.rarity || 'Unknown'} × ${row.quantity}`; }).join('\n') || 'No creatures collected. Use /creature draw.') +
-      `\n${ready ? 'Capsule ready.' : `Next capsule: <t:${Math.ceil((current.last_draw + COOLDOWN) / 1000)}:R>.`}`);
-  }
+  if (action === 'collection') return send(collectionCard(collect(c.db, i.guildId, i.user.id), Date.now()));
   try {
     const result = perform(c.db, { guild: i.guildId, user: i.user.id, interaction: i.id, action, now: Date.now(),
       species: ['release', 'evolve'].includes(action) ? i.options.getString('species', true) : null,
       count: action === 'release' ? i.options.getInteger('count') ?? 1 : null });
-    return send(resultText(result));
+    return send(resultCard(result, i.publicShortcut));
   } catch (error) { if (error instanceof InputError) return send(error.message); throw error; }
 }
 module.exports = { startGame: (i, context) => execute(i, context, 'draw'), init, commands: [{ data, execute }], species, evolution, COOLDOWN, perform, collect, InputError };

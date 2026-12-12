@@ -131,3 +131,19 @@ test('capped arcade XP is reported accurately while career shift rewards remain 
   const g = game(t); g.choose(); g.db.prepare('UPDATE arcade_players SET xp=?').run(economy.MAX);
   const result = g.act('shift'); assert.equal(result.xpGain, 0); assert.equal(arcstore.profile(g.db, 'guild', 'user', 0).xp, economy.MAX); assert.match(careers.text(result), /and 0 arcade XP/); assert.ok(result.earned <= 60);
 });
+
+test('career progress previews the next tier, cooldown and actual post-promotion pay', t => {
+  const g = game(t); g.choose('keeper');
+  const before = g.advance(4);
+  assert.match(careers.text(before), /1 more shift to \*\*Practiced\*\* · 35 coins/);
+  assert.match(careers.text(before), /Next shift · 30 coins · <t:7200:R>/);
+  assert.match(careers.describe(g.db, 'guild', 'user', 4 * careers.SHIFT_MS), /Ready with .*\/arcade shift/);
+  const promoted = g.act('shift', {}, 4 * careers.SHIFT_MS);
+  assert.match(careers.text(promoted), /Promoted to Practiced/);
+  assert.match(careers.text(promoted), /7 more shifts to \*\*Specialist\*\* · 40 coins/);
+  g.advance(20, 5 * careers.SHIFT_MS);
+  assert.match(careers.describe(g.db, 'guild', 'user'), /Master rank.*\/arcade prestige/);
+  const preview = careers.text(g.act('preview', { channel: 'c' }, 25 * careers.SHIFT_MS));
+  assert.match(preview, /Next shift pay drops from 50 to 32/);
+  assert.match(preview, /<t:45300:R>.*\/arcade prestige confirm:[0-9a-f]{24}/);
+});

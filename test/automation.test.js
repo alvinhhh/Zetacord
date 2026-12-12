@@ -63,6 +63,67 @@ function fixture(t, path = ':memory:') {
 async function run(f, name) { return automation.commands.find(c => c.data.name === name).execute(f.i, f.context); }
 function sent(f) { return f.events.filter(e => e[0] === 'send'); }
 
+function pageButton(f, payload) {
+  return { ...f.i, isButton: () => true, customId: payload.components[0].components[1].data.custom_id,
+    message: { author: f.me.user, flags: { has: flag => flag === MessageFlags.Ephemeral } },
+    async deferUpdate() { f.events.push(['ack']); } };
+}
+
+test('automation paging preserves whole rows and rechecks owner, message, guild and current authority', async t => {
+  const f = fixture(t); f.values.sub = 'list';
+  await run(f, 'timedpost');
+  assert.match(f.events.at(-1)[1].content, /timedpost set.*timedpost calendar/);
+  for (let j = 0; j < 12; j++) f.put('timedpost', `post-${String(j).padStart(2, '0')}`,
+    { channel: ids.channel, template: 'Private template' }, 600000);
+  await run(f, 'timedpost');
+  const first = f.events.at(-1)[1], click = pageButton(f, first);
+  assert.match(first.content, /Page 1\/2/);
+  assert.doesNotMatch(first.content, /post-10|Private template/);
+  assert.ok(first.components[0].components[0].data.disabled);
+  assert.deepEqual(first.allowedMentions.parse, []);
+  assert.equal(await automation.component(click, f.context), true);
+  const second = f.events.at(-1)[1];
+  assert.match(second.content, /Page 2\/2[\s\S]*post-11/);
+  assert.ok(second.components[0].components[1].data.disabled);
+  for (const override of [{ user: f.caller.user }, { guildId: ids.other }, { message: { author: f.me.user } },
+    { message: { ...click.message, author: f.caller.user } }, { customId: 'listing:auto:constructor:' + ids.actor + ':1' }])
+    await assert.rejects(automation.component({ ...click, ...override }, f.context), /unavailable/);
+  f.actor.permissions = new PermissionsBitField();
+  await assert.rejects(automation.component(click, f.context), /permission/);
+  assert.equal(f.events.filter(([kind]) => kind === 'reply').length, 3);
+});
+
+test('paged tags filter roles again and never reveal names after access is removed', async t => {
+  const f = fixture(t); f.values.sub = 'list'; f.i.user = f.caller.user;
+  f.caller.roles.cache.set(ids.role, {});
+  for (let j = 0; j < 11; j++) f.put('tag', 'secret-' + j, f.response({ roles: [ids.role] }));
+  await run(f, 'tag');
+  const click = pageButton(f, f.events.at(-1)[1]);
+  f.caller.roles.cache.clear();
+  await automation.component(click, f.context);
+  assert.match(f.events.at(-1)[1].content, /No tags/);
+  assert.doesNotMatch(f.events.at(-1)[1].content, /secret/);
+  assert.deepEqual(f.events.at(-1)[1].components, []);
+});
+
+test('AutoMod names cannot inject formatting and field errors show the option to fix', async t => {
+  const f = fixture(t); Object.assign(f.values, { sub: 'keyword', keywords: 'abc', name: '@everyone **bold** [label](link)', 'exempt-roles': '123' });
+  await assert.rejects(run(f, 'automod'), /exempt-roles.*17–20/);
+  delete f.values['exempt-roles'];
+  await run(f, 'automod'); f.values.sub = 'list'; await run(f, 'automod');
+  const payload = f.events.at(-1)[1];
+  assert.doesNotMatch(payload.content, /@everyone|\*\*bold\*\*|\[label\]\(link\)/);
+  assert.match(payload.content, /automod enable/);
+  assert.deepEqual(payload.allowedMentions.parse, []);
+});
+
+test('prefix lists reflect the active prefix, disabled state and saved cooldown', async t => {
+  const f = fixture(t); f.values.sub = 'list'; f.put('custom', 'team-info', f.response());
+  await run(f, 'customcommand'); assert.match(f.events.at(-1)[1].content, /!team-info.*30s cooldown/);
+  f.context.config.client.prefix = ''; await run(f, 'customcommand');
+  assert.match(f.events.at(-1)[1].content, /prefix off[\s\S]+appearance settings/);
+});
+
 test('all automation slash schemas serialize, use unique names and order required options first', () => {
   const names = new Set();
   function options(nodes) {
@@ -189,6 +250,10 @@ test('templates interpolate once, cap input/output and never evaluate code or pi
     { guild: f.guild, user: { id: ids.user, username: '{server}' }, args: '{user} one' });
   assert.equal(content, '{server} {user} one {user} 12 {unknown} $(touch /tmp/unsafe)');
   assert.equal(render('x'.repeat(3000), { guild: f.guild }).length, 2000);
+  const escaped = render('**Reply** {arg1} {args}', { guild: f.guild, args: '@everyone [test](url) <t:1:R>' });
+  assert.match(escaped, /^\*\*Reply\*\*/);
+  assert.doesNotMatch(escaped, /@everyone|\[test\]\(url\)|<t:1:R>/);
+  assert.equal(render('{args}', { guild: f.guild, args: 'a'.repeat(499) + '💡' }), 'a'.repeat(499) + '…');
   f.put('custom', 'hello', f.response({ template: '@everyone {user} {args}' })); f.message.content = '!hello $(whoami)';
   assert.equal(await automation.message(f.message, f.context), true);
   assert.deepEqual(sent(f)[0][2].allowedMentions, { parse: [], repliedUser: false }); assert.match(sent(f)[0][2].content, /\$\(whoami\)/);

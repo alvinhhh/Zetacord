@@ -9,6 +9,7 @@ const {
   SKUFlags,
 } = require('discord.js');
 const { selfRole, fail } = require('./administration/common');
+const { clean, number, panel } = require('./engagement/display');
 
 const data = new SlashCommandBuilder()
   .setName('membership')
@@ -37,6 +38,11 @@ function active(e, user, now) {
   );
 }
 const pending = new Set();
+function roleList(label, roles) {
+  if (!roles.length) return '';
+  const shown = roles.slice(0, 20).map(id => `<@&${id}>`).join(', ');
+  return `\n**${label}** · ${shown}${roles.length > 20 ? ` and ${number(roles.length - 20)} more` : ''}`;
+}
 async function reconcile(client, c, guild, user, now = Date.now()) {
   const id = guild.id + ':' + user;
   if (pending.has(id)) fail('Membership sync is in progress.');
@@ -74,7 +80,9 @@ async function reconcile(client, c, guild, user, now = Date.now()) {
         current.add(role);
     }
     const tracked = new Set(grants.map((r) => r.role));
+    const added = [], removed = [], retained = [];
     for (const role of new Set([...current, ...tracked])) {
+      if (current.has(role) && member.roles.cache.has(role)) retained.push(role);
       if (!current.has(role) && !member.roles.cache.has(role)) {
         c.db
           .prepare('DELETE FROM membership_grants WHERE guild=? AND user=? AND role=?')
@@ -94,15 +102,22 @@ async function reconcile(client, c, guild, user, now = Date.now()) {
             'INSERT INTO membership_grants VALUES(?,?,?,?) ON CONFLICT(guild,user,role) DO UPDATE SET next_check=excluded.next_check',
           )
           .run(guild.id, user, role, now + 300000);
-        if (!member.roles.cache.has(role)) await member.roles.add(safe, 'Active Discord subscription');
+        if (!member.roles.cache.has(role)) {
+          await member.roles.add(safe, 'Active Discord subscription');
+          added.push(role);
+        }
       } else {
         await member.roles.remove(safe, 'Discord subscription ended');
+        removed.push(role);
         c.db
           .prepare('DELETE FROM membership_grants WHERE guild=? AND user=? AND role=?')
           .run(guild.id, user, role);
       }
     }
-    return current.size ? 'Subscription roles synchronized.' : 'No active subscription.';
+    const status = current.size ? 'Subscription roles synchronized.' :
+      mapping.length ? 'No active subscription found. Check `/membership plans` for available subscriptions.' :
+        'No subscription roles are configured.';
+    return status + roleList('Added', added) + roleList('Already assigned', retained) + roleList('Removed', removed);
   } finally {
     pending.delete(id);
   }
@@ -110,9 +125,9 @@ async function reconcile(client, c, guild, user, now = Date.now()) {
 async function execute(i, c) {
   await i.deferReply({ flags: MessageFlags.Ephemeral });
   if (i.options.getSubcommand() === 'sync')
-    return i.editReply(await reconcile(c.client, c, i.guild, i.user.id));
+    return i.editReply(panel(c, 'Membership status', await reconcile(c.client, c, i.guild, i.user.id)));
   const mapping = plans(c.config);
-  if (!mapping.length) return i.editReply('No subscriptions are configured.');
+  if (!mapping.length) return i.editReply(panel(c, 'Membership plans', 'No subscriptions are configured for this server.'));
   const skus = await c.client.application.fetchSKUs();
   const visible = mapping
     .map(([sku]) => skus.get(sku))
@@ -122,7 +137,7 @@ async function execute(i, c) {
         s.flags.has(SKUFlags.UserSubscription) &&
         s.flags.has(SKUFlags.Available),
     );
-  if (!visible.length) return i.editReply('No subscriptions are available.');
+  if (!visible.length) return i.editReply(panel(c, 'Membership plans', 'No plans are available to purchase. Existing subscribers can use `/membership sync`.'));
   const rows = [];
   for (let start = 0; start < Math.min(25, visible.length); start += 5) {
     rows.push(
@@ -133,8 +148,11 @@ async function execute(i, c) {
       ),
     );
   }
+  const roles = new Map(mapping);
+  const shown = visible.slice(0, 25).map(s => `**${clean(s.name || 'Subscription', 100)}** · <@&${roles.get(s.id)}>`);
+  if (visible.length > 25) shown.push(`Showing 25 of ${number(visible.length)} available plans.`);
   return i.editReply({
-    content: 'After subscribing, use /membership sync to apply your role.',
+    ...panel(c, 'Membership plans', shown.join('\n') + '\n\nAfter subscribing, use `/membership sync` to apply your role.'),
     components: rows,
   });
 }
