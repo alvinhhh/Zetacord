@@ -1,4 +1,4 @@
-const { SaxesParser } = require('saxes');
+const { createHash } = require('node:crypto');
 
 const rules = {
   youtube: /^UC[\w-]{22}$/,
@@ -43,6 +43,7 @@ function validate(kind, account, config) {
 }
 
 function xmlEntries(xml) {
+  const { SaxesParser } = require('saxes');
   const parser = new SaxesParser();
   const entries = [];
   const stack = [];
@@ -98,8 +99,31 @@ function xmlEntries(xml) {
   return entries;
 }
 
-async function request(url, opts = {}, fetchImpl = fetch) {
-  const res = await fetchImpl(url, { ...opts, signal: AbortSignal.timeout(8000), redirect: 'error' });
+// Always revalidate; a cached body must never hide a provider error or a new post.
+// Each reader owns its cache, including authenticated representations.
+function responseCache() {
+  return { responses: new Map(), bytes: 0 };
+}
+function forget(cache, key) {
+  const previous = cache.responses.get(key);
+  if (previous) cache.bytes -= previous.bytes;
+  cache.responses.delete(key);
+}
+async function request(url, opts = {}, fetchImpl = fetch, cache, xml = false) {
+  const headers = new Headers(opts.headers);
+  const cacheable = cache && (!opts.method || opts.method.toUpperCase() === 'GET') && !opts.body;
+  // Key authenticated variants without retaining the literal request headers.
+  const key = cacheable ? createHash('sha256')
+    .update(JSON.stringify([url, [...headers].sort(), xml])).digest('base64url') : null;
+  const previous = key && cache.responses.get(key);
+  if (previous?.etag) headers.set('If-None-Match', previous.etag);
+  if (previous?.modified) headers.set('If-Modified-Since', previous.modified);
+  const res = await fetchImpl(url, { ...opts, ...(cacheable ? { headers } : {}), signal: AbortSignal.timeout(8000), redirect: 'error' });
+  const reusable = !/\bno-store\b/i.test(res.headers?.get('cache-control') || '') && res.headers?.get('vary')?.trim() !== '*';
+  if (res.status === 304 && previous) {
+    if (!reusable) forget(cache, key);
+    return xml ? JSON.parse(previous.text) : previous.text;
+  }
   if (!res.ok) throw new Error(`Provider HTTP ${res.status}`);
   const chunks = [];
   let size = 0;
@@ -108,12 +132,31 @@ async function request(url, opts = {}, fetchImpl = fetch) {
     if (size > 2097152) throw new Error('Feed exceeds 2 MiB.');
     chunks.push(chunk);
   }
-  return Buffer.concat(chunks).toString('utf8');
+  if (cacheable) forget(cache, key);
+  const text = Buffer.concat(chunks, size).toString('utf8');
+  const value = xml ? xmlEntries(text) : text;
+  if (cacheable) {
+    const etag = res.headers?.get('etag');
+    const modified = res.headers?.get('last-modified');
+    if (reusable && (etag || modified) && (etag?.length || 0) <= 4096 && (modified?.length || 0) <= 4096) {
+      // Keep normalized posts instead of parsing an unchanged XML document
+      // every poll. Charge at least the original size against the cache.
+      const saved = xml ? JSON.stringify(value) : text;
+      const bytes = Math.max(size, saved.length * 2);
+      if (bytes <= 16 * 1024 * 1024) {
+        while (cache.responses.size >= 128 || cache.bytes + bytes > 16 * 1024 * 1024)
+          forget(cache, cache.responses.keys().next().value);
+        cache.responses.set(key, { text: saved, bytes, etag, modified });
+        cache.bytes += bytes;
+      }
+    }
+  }
+  return value;
 }
 const tokens = new Map();
-async function entries(kind, account, config, env = process.env, fetchImpl = fetch) {
+async function entries(kind, account, config, env = process.env, fetchImpl = fetch, cache) {
   validate(kind, account, config);
-  const read = (url, opts) => request(url, opts, fetchImpl);
+  const read = (url, opts) => request(url, opts, fetchImpl, cache);
   const json = async (url, opts) => JSON.parse(await read(url, opts));
   const auth = (name) => {
     if (!env[name]) throw new Error(`Configure ${name}.`);
@@ -121,9 +164,9 @@ async function entries(kind, account, config, env = process.env, fetchImpl = fet
   };
   const bearer = (token) => ({ headers: { Authorization: `Bearer ${token}` } });
   const result = (id, title, url) => ({ id: String(id), title, url });
-  if (kind === 'rss' || kind === 'podcast') return xmlEntries(await read(config.integrations.rss[account]));
+  if (kind === 'rss' || kind === 'podcast') return request(config.integrations.rss[account], {}, fetchImpl, cache, true);
   if (kind === 'youtube')
-    return xmlEntries(await read(`https://www.youtube.com/feeds/videos.xml?channel_id=${account}`));
+    return request(`https://www.youtube.com/feeds/videos.xml?channel_id=${account}`, {}, fetchImpl, cache, true);
   if (kind === 'steam') {
     const data = await json(
       `https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid=${account}&count=20&maxlength=1`,
@@ -214,4 +257,9 @@ async function entries(kind, account, config, env = process.env, fetchImpl = fet
     )
     .map((p) => result(p.stream.start_time, p.stream_title, 'https://kick.com/' + p.slug));
 }
-module.exports = { entries, validate, xmlEntries, request, kinds: Object.keys(rules) };
+function createReader() {
+  const cache = responseCache();
+  return (kind, account, config, env = process.env, fetchImpl = fetch) =>
+    entries(kind, account, config, env, fetchImpl, cache);
+}
+module.exports = { entries, createReader, validate, xmlEntries, request, kinds: Object.keys(rules) };

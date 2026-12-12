@@ -6,7 +6,7 @@ const {
   ChannelType,
 } = require('discord.js');
 const { createHash } = require('node:crypto');
-const { entries, validate, kinds } = require('./feeds/providers');
+const { entries, createReader, validate, kinds } = require('./feeds/providers');
 const { channel, permitted, fail } = require('./administration/common');
 const { clean, clip, number, relative, when, panel } = require('./engagement/display');
 
@@ -22,6 +22,7 @@ function init(db) {
     account TEXT NOT NULL, seen TEXT NOT NULL, next_check INTEGER NOT NULL, error TEXT,
     UNIQUE(guild,channel,kind,account)
   )`);
+  db.exec('CREATE INDEX IF NOT EXISTS feed_subscriptions_due ON feed_subscriptions(guild,next_check,id)');
 }
 const data = new SlashCommandBuilder()
   .setName('feed')
@@ -197,16 +198,26 @@ async function deliver(row, c, now, read = entries) {
   }
   c.db.prepare('UPDATE feed_subscriptions SET next_check=?,error=NULL WHERE id=?').run(now + 180000, row.id);
 }
+const readers = new WeakMap();
 async function tick(client, c, now) {
   const due = c.db
     .prepare(
       'SELECT * FROM feed_subscriptions WHERE guild=? AND next_check<=? ORDER BY next_check,id LIMIT 4',
     )
     .all(c.config.server.id, now);
+  if (!due.length) return;
+  let read = readers.get(c);
+  if (!read) readers.set(c, read = createReader());
+  const sources = new Map();
+  const sharedRead = (kind, account, config) => {
+    const key = JSON.stringify([kind, account]);
+    if (!sources.has(key)) sources.set(key, read(kind, account, config));
+    return sources.get(key);
+  };
   await Promise.all(
     due.map(async (row) => {
       try {
-        await deliver(row, c, now);
+        await deliver(row, c, now, sharedRead);
       } catch {
         c.db
           .prepare(
