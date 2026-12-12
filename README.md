@@ -25,6 +25,8 @@ npm start
 
 Open `/help` in the server. For a local check without Discord credentials, run `npm test` and `npm run register -- --dry-run`. To include MongoDB recovery tests, set `MODERATION_TEST_MONGO_URI` to a disposable MongoDB instance. The suite creates and removes its own test database.
 
+Run `npm run bench` to measure local message handling, voice XP, scheduled jobs, rankings, help and game rendering. See [performance results and reproduction steps](docs/performance.md) for the Discord replay, regression checks and database upgrade notes.
+
 ## Commands and configuration
 
 | Feature | Commands and setup |

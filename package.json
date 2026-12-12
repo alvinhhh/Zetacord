@@ -15,7 +15,9 @@
     "start": "node --env-file-if-exists=.env index.js",
     "dev": "node --env-file-if-exists=.env --watch index.js",
     "register": "node --env-file-if-exists=.env scripts/register.js",
-    "test": "node --test"
+    "test": "node --test",
+    "bench": "node --expose-gc scripts/bench.js",
+    "bench:compare": "node scripts/bench-compare.js"
   },
   "dependencies": {
     "@napi-rs/canvas": "^1.2.1",
