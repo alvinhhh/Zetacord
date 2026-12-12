@@ -12,10 +12,12 @@ function init(db) {
     PRIMARY KEY(guild_id,scope));`);
   initialized.add(db);
 }
+const stores = new WeakMap();
 function store(db) {
+  if (stores.has(db)) return stores.get(db);
   init(db);
   const decode = row => row ? { ...row, spec: JSON.parse(row.spec) } : null;
-  return {
+  const api = {
     get(guild, kind, name) { return decode(db.prepare('SELECT * FROM server_workflows WHERE guild_id=? AND kind=? AND name=?').get(guild, kind, name)); },
     list(guild, kind) { return db.prepare('SELECT * FROM server_workflows WHERE guild_id=? AND kind=? ORDER BY name').all(guild, kind).map(decode); },
     put(guild, kind, name, actor, spec, enabled = true) {
@@ -48,5 +50,7 @@ function store(db) {
       } catch (error) { db.exec('ROLLBACK TO workflow_claim; RELEASE workflow_claim'); throw error; }
     },
   };
+  stores.set(db, api);
+  return api;
 }
 module.exports = { init, store };

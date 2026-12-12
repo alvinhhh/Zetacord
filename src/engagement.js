@@ -1,3 +1,4 @@
+const { statement } = require('./sql');
 const { replyPrivately } = require('./interaction-error');
 const { SlashCommandBuilder, MessageFlags, PermissionFlagsBits: P, ActionRowBuilder, ButtonBuilder, ButtonStyle,
   ModalBuilder, TextInputBuilder, TextInputStyle } = require('discord.js');
@@ -606,8 +607,10 @@ async function message(message, context) {
   const now = Date.now();
   // Never award delayed/replayed messages or advance a user's clock from a future timestamp.
   if (!Number.isSafeInteger(message.createdTimestamp) || now - message.createdTimestamp > 300000 || message.createdTimestamp > now + 5000) return;
-  const config = store.settings(context.db, message.guild.id); const current = store.member(context.db, message.guild.id, message.author.id);
-  if (!config.xp_enabled || !current.opted_in || current.xp >= store.MAX ||
+  const config = store.settings(context.db, message.guild.id);
+  if (!config.xp_enabled) return;
+  const current = store.member(context.db, message.guild.id, message.author.id);
+  if (!current.opted_in || current.xp >= store.MAX ||
     (current.last_xp !== null && message.createdTimestamp - current.last_xp < config.xp_cooldown)) return;
   let roles = message.member?.roles?.cache ? [...message.member.roles.cache.keys()] : undefined;
   if (store.xpRules(context.db, message.guild.id).some(row => row.kind === 'role')) {
@@ -679,10 +682,10 @@ async function tick(client, context, nowMs = Date.now()) {
     const configuredGuild = context.config?.server?.id;
     const scope = configuredGuild ? ' AND guild_id=?' : '';
     const params = configuredGuild ? [nowMs, configuredGuild] : [nowMs];
-    const due = db.prepare(`SELECT guild_id,giveaway_id FROM engagement_giveaways WHERE status='open' AND ends_at<=?${scope} ORDER BY ends_at LIMIT 25`).all(...params);
+    const due = statement(db, `SELECT guild_id,giveaway_id FROM engagement_giveaways WHERE status='open' AND ends_at<=?${scope} ORDER BY ends_at LIMIT 25`).all(...params);
     for (const row of due) store.transaction(db, () => giveawayDraws.request(db, row.guild_id, row.giveaway_id, false, `scheduled:${row.giveaway_id}:${nowMs}`, nowMs));
     for (const row of giveawayDraws.pending(db, configuredGuild, nowMs)) await giveawayDraws.perform(client, context, row.guild_id, row.giveaway_id, nowMs);
-    const pending = db.prepare(`SELECT guild_id,giveaway_id FROM engagement_giveaways WHERE displayed_version<version AND delivery_at<=?${scope} ORDER BY delivery_at,ends_at LIMIT 25`).all(...params);
+    const pending = statement(db, `SELECT guild_id,giveaway_id FROM engagement_giveaways WHERE displayed_version<version AND delivery_at<=?${scope} ORDER BY delivery_at,ends_at LIMIT 25`).all(...params);
     for (const row of pending) await deliver(client, context, row.guild_id, row.giveaway_id, nowMs);
   } finally { ticking.delete(db); }
 }

@@ -1,3 +1,4 @@
+const { statement } = require('../sql');
 const store = require('./store');
 
 const running = new WeakMap();
@@ -20,7 +21,7 @@ function request(db, guild, id, reroll, requestId, now) {
   return { id, pending: true, jobId: requestId };
 }
 function pending(db, guild, now) {
-  return db.prepare(`SELECT guild_id,giveaway_id FROM engagement_giveaway_draw_jobs WHERE next_at<=?${guild ? ' AND guild_id=?' : ''}
+  return statement(db, `SELECT guild_id,giveaway_id FROM engagement_giveaway_draw_jobs WHERE next_at<=?${guild ? ' AND guild_id=?' : ''}
     ORDER BY next_at,guild_id,giveaway_id LIMIT 25`).all(...(guild ? [now, guild] : [now]));
 }
 function complete(db, guild, id, requestId, result) {

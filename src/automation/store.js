@@ -21,10 +21,12 @@ function init(db) {
   initialized.add(db);
 }
 
+const stores = new WeakMap();
 function store(db) {
+  if (stores.has(db)) return stores.get(db);
   init(db);
   const decode = row => row ? { ...row, data: JSON.parse(row.data) } : null;
-  return {
+  const api = {
     get(guild, kind, name) {
       return decode(db.prepare('SELECT * FROM automation_rules WHERE guild_id=? AND kind=? AND name=?').get(guild, kind, name));
     },
@@ -80,6 +82,8 @@ function store(db) {
       db.prepare('DELETE FROM automation_cooldowns WHERE next_ms<=?').run(now);
     },
   };
+  stores.set(db, api);
+  return api;
 }
 
 module.exports = { init, store };

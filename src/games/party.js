@@ -1,5 +1,6 @@
 'use strict';
 
+const { statement } = require('../sql');
 const { randomBytes, randomInt } = require('node:crypto');
 const {
   ActionRowBuilder,
@@ -55,6 +56,7 @@ function init(db) {
       state TEXT NOT NULL,
       updated_at INTEGER NOT NULL
     ) STRICT;
+    CREATE INDEX IF NOT EXISTS party_live_matches ON party_games(id) WHERE kind='spyfall' AND status='active';
     CREATE TABLE IF NOT EXISTS boardgame_claims (
       guild_id TEXT NOT NULL,
       user_id TEXT NOT NULL,
@@ -890,8 +892,7 @@ async function component(i, { db, config }) {
 }
 
 async function tick(client, { db, config }, nowMs = Date.now()) {
-  const candidates = db
-    .prepare("SELECT id FROM party_games WHERE kind='spyfall' AND status='active'")
+  const candidates = statement(db, "SELECT id FROM party_games WHERE kind='spyfall' AND status='active'")
     .all();
   const expired = [];
   for (const row of candidates) {

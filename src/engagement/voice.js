@@ -1,3 +1,4 @@
+const { statement } = require('../sql');
 const store = require('./store');
 
 const MINUTE = 60000;
@@ -10,19 +11,23 @@ function runtime(db) {
 }
 const allowed = (guild, context) => guild && guild.available !== false && (!context.config?.server?.id || guild.id === context.config.server.id);
 function clear(db, context) {
-  if (context.config?.server?.id) db.prepare('DELETE FROM engagement_voice_sessions WHERE guild_id=?').run(context.config.server.id);
-  else db.prepare('DELETE FROM engagement_voice_sessions').run();
+  if (context.config?.server?.id) statement(db, 'DELETE FROM engagement_voice_sessions WHERE guild_id=?').run(context.config.server.id);
+  else statement(db, 'DELETE FROM engagement_voice_sessions').run();
 }
-function candidates(guild, db) {
-  const config = store.voiceSettings(db, guild.id);
+function candidates(guild, db, config, members) {
   if (!config.enabled) return new Map();
   const present = [];
+  const rules = store.xpRules(db, guild.id);
+  const rolePolicy = rules.some(rule => rule.kind === 'role');
   for (const state of guild.voiceStates?.cache?.values() || []) {
     const member = state.member; const user = member?.user;
     if (!user || user.bot || !state.channelId || state.channelId === guild.afkChannelId ||
-      state.deaf || state.selfDeaf || state.serverDeaf || state.suppress || !store.member(db, guild.id, user.id).opted_in) continue;
-    const roles = member.roles?.cache ? [...member.roles.cache.keys()] : undefined;
-    const policy = store.xpPolicy(db, guild.id, { channelId: state.channelId, parentId: state.channel?.parentId, roles });
+      state.deaf || state.selfDeaf || state.serverDeaf || state.suppress) continue;
+    const enrolled = members.get(user.id) ?? statement(db,
+      'SELECT opted_in FROM engagement_members WHERE guild_id=? AND user_id=?').get(guild.id, user.id);
+    if (!enrolled?.opted_in) continue;
+    const roles = rolePolicy && member.roles?.cache ? [...member.roles.cache.keys()] : undefined;
+    const policy = store.xpPolicy(db, guild.id, { channelId: state.channelId, parentId: state.channel?.parentId, roles }, rules);
     const amount = Math.floor(config.amount * policy.multiplier / 10000);
     if (policy.eligible && amount > 0) present.push({ user: user.id, channel: state.channelId, amount });
   }
@@ -36,35 +41,40 @@ function observe(guild, context, now, event = false, baseline = false) {
   if (!current.active || !allowed(guild, context) || !Number.isSafeInteger(now) || now < 0 || now < (current.observed.get(guild.id) ?? 0)) return [];
   current.guilds.set(guild.id, guild); current.observed.set(guild.id, now);
   return store.transaction(db, () => {
-    const next = candidates(guild, db); const results = [];
-    const previous = db.prepare('SELECT * FROM engagement_voice_sessions WHERE guild_id=?').all(guild.id);
+    // Read policy and membership once per synchronous transaction. Recheck
+    // every observation, including transitions to a different channel.
+    const config = store.voiceSettings(db, guild.id);
+    const previous = statement(db, `SELECT s.*, m.opted_in, m.xp FROM engagement_voice_sessions s
+      LEFT JOIN engagement_members m USING (guild_id, user_id) WHERE s.guild_id=?`).all(guild.id);
+    const members = new Map(previous.map(row => [row.user_id, row]));
+    const next = candidates(guild, db, config, members);
+    const results = [];
     const retained = new Set();
     for (const row of previous) {
       const candidate = next.get(row.user_id);
       const continuous = candidate && candidate.channel === row.channel_id && candidate.amount === row.amount;
-      const member = store.member(db, guild.id, row.user_id);
       const elapsed = now - row.observed_at;
       let pending = row.pending_ms;
       // A voice event confirms the preceding state up to its transition. A periodic tick
       // only confirms an interval when the cached member is still eligible in that state.
-      if (!baseline && member.opted_in && store.voiceSettings(db, guild.id).enabled && (event || continuous) && elapsed >= 0 && elapsed <= MAX_GAP) {
+      if (!baseline && row.opted_in && config.enabled && (event || continuous) && elapsed >= 0 && elapsed <= MAX_GAP) {
         pending += elapsed;
         const minutes = Math.floor(pending / MINUTE); pending %= MINUTE;
-        if (minutes > 0 && member.xp < store.MAX) {
-          const xp = Math.min(store.MAX, member.xp + minutes * row.amount);
-          db.prepare('UPDATE engagement_members SET xp=? WHERE guild_id=? AND user_id=? AND opted_in=1').run(xp, guild.id, row.user_id);
-          results.push({ guild, user: row.user_id, earned: { xp, level: store.level(xp), previousLevel: store.level(member.xp) } });
+        if (minutes > 0 && row.xp < store.MAX) {
+          const xp = Math.min(store.MAX, row.xp + minutes * row.amount);
+          statement(db, 'UPDATE engagement_members SET xp=? WHERE guild_id=? AND user_id=? AND opted_in=1').run(xp, guild.id, row.user_id);
+          results.push({ guild, user: row.user_id, earned: { xp, level: store.level(xp), previousLevel: store.level(row.xp) } });
         }
       } else pending = 0;
       if (continuous) {
-        db.prepare('UPDATE engagement_voice_sessions SET observed_at=?,pending_ms=? WHERE guild_id=? AND user_id=?')
+        statement(db, 'UPDATE engagement_voice_sessions SET observed_at=?,pending_ms=? WHERE guild_id=? AND user_id=?')
           .run(now, pending, guild.id, row.user_id);
         retained.add(row.user_id);
-      } else db.prepare('DELETE FROM engagement_voice_sessions WHERE guild_id=? AND user_id=?').run(guild.id, row.user_id);
+      } else statement(db, 'DELETE FROM engagement_voice_sessions WHERE guild_id=? AND user_id=?').run(guild.id, row.user_id);
     }
     for (const entry of next.values()) {
       if (retained.has(entry.user)) continue;
-      db.prepare('INSERT INTO engagement_voice_sessions VALUES (?,?,?,?,?,?)').run(guild.id, entry.user, entry.channel, now, 0, entry.amount);
+      statement(db, 'INSERT INTO engagement_voice_sessions VALUES (?,?,?,?,?,?)').run(guild.id, entry.user, entry.channel, now, 0, entry.amount);
     }
     return results;
   });
@@ -89,14 +99,14 @@ function tick(client, context, now = Date.now()) {
   const guilds = client.guilds?.cache || current.guilds;
   for (const id of current.guilds.keys()) {
     if (guilds.has(id)) continue;
-    context.db.prepare('DELETE FROM engagement_voice_sessions WHERE guild_id=?').run(id);
+    statement(context.db, 'DELETE FROM engagement_voice_sessions WHERE guild_id=?').run(id);
     current.guilds.delete(id); current.observed.delete(id);
   }
   const results = [];
   for (const guild of guilds.values()) {
     if (context.config?.server?.id && guild.id !== context.config.server.id) continue;
     if (!allowed(guild, context)) {
-      context.db.prepare('DELETE FROM engagement_voice_sessions WHERE guild_id=?').run(guild.id);
+      statement(context.db, 'DELETE FROM engagement_voice_sessions WHERE guild_id=?').run(guild.id);
       current.guilds.delete(guild.id); current.observed.delete(guild.id); continue;
     }
     results.push(...observe(guild, context, now));

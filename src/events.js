@@ -119,9 +119,16 @@ function attach(client, context) {
   function on(event, fn) {
     client.on(event, (...args) => track(event, () => fn(...args)));
   }
+  // The feature catalog is fixed at attach time. Preserve hook order and
+  // never dispatch a text command a second time as a message observer.
+  const subscribers = new Map();
+  function handlers(hook) {
+    if (!subscribers.has(hook)) subscribers.set(hook, features.filter(feature =>
+      feature[hook] && !(hook === 'message' && feature.textCommand)));
+    return subscribers.get(hook);
+  }
   async function run(hook, args, stopOnHandled = false) {
-    for (const feature of features) {
-      if (!feature[hook] || (hook === 'message' && feature.textCommand)) continue;
+    for (const feature of handlers(hook)) {
       try {
         const result = await feature[hook](...args, context);
         if (stopOnHandled && result === true) return true;
@@ -136,8 +143,8 @@ function attach(client, context) {
   async function tick() {
     if (closed) return;
     await Promise.all(
-      features.map(async (feature) => {
-        if (!feature.tick || ticking.has(feature)) return;
+      handlers('tick').map(async (feature) => {
+        if (ticking.has(feature)) return;
         ticking.add(feature);
         try {
           await feature.tick(client, context, Date.now());

@@ -1,5 +1,19 @@
 'use strict';
 const { store } = require('./store');
+const { snapshot } = require('../sql');
+const rules = snapshot('server_workflows', (db, guild) => {
+  const byEvent = new Map();
+  for (const row of store(db).list(guild, 'rule')) {
+    if (!row.enabled) continue;
+    const { event, conditions, actions, cooldownSeconds } = row.spec;
+    const channels = new Set(actions.filter(a => a.channel).map(a => a.channel));
+    const scopes = [[`rule:${row.name}`, cooldownSeconds * 1000], ['server', 1000],
+      ...[...channels].map(id => [`channel:${id}`, 5000])];
+    if (!byEvent.has(event)) byEvent.set(event, []);
+    byEvent.get(event).push({ row, scopes, contains: conditions.contains?.toLowerCase() });
+  }
+  return byEvent;
+});
 const { render, renderEmbed } = require('./schema');
 const { P, fail, home, fresh, operator, bot, target, noMentions } = require('../automation/safety');
 async function source(guild, channel, actor, history = false) {
@@ -24,12 +38,9 @@ async function validateReferences(guild, actor, spec) {
     else await target(guild, action.channel, actor, [P.SendMessages, ...(action.type === 'embed' ? [P.EmbedLinks] : [])], [P.ViewChannel, P.SendMessages, ...(action.type === 'embed' ? [P.EmbedLinks] : [])]);
   }
 }
-function matches(spec, event, member, now) {
-  const c = spec.conditions;
+function matchesEvent(c, event, now, contains, content) {
   if (c.channels?.length && !c.channels.includes(event.channel?.id)) return false;
-  if (c.roles?.length && (!member || !c.roles.some(id => member.roles.cache.has(id)))) return false;
-  if (c.withoutRoles?.length && (!member || c.withoutRoles.some(id => member.roles.cache.has(id)))) return false;
-  if (c.contains !== undefined && (event.content === undefined || !event.content.toLowerCase().includes(c.contains.toLowerCase()))) return false;
+  if (contains !== undefined && !content?.includes(contains)) return false;
   if (c.hasAttachment !== undefined && (event.hasAttachment === undefined || c.hasAttachment !== event.hasAttachment)) return false;
   if (c.emoji !== undefined && c.emoji !== event.emoji) return false;
   if (c.messageId !== undefined && c.messageId !== event.messageId) return false;
@@ -43,13 +54,19 @@ function matches(spec, event, member, now) {
 async function dispatch(event, context, now = Date.now()) {
   if (!home(event.guild, context) || !event.user || event.user.bot || event.webhook || event.system) return false;
   const db = store(context.db);
-  for (const row of db.list(event.guild.id, 'rule').filter(r => r.enabled && r.spec.event === event.event)) {
-    const scopes = [[`rule:${row.name}`, row.spec.cooldownSeconds * 1000], ['server', 1000], ...[...new Set(row.spec.actions.filter(a => a.channel).map(a => a.channel))].map(id => [`channel:${id}`, 5000])];
+  const candidates = rules(context.db, event.guild.id).get(event.event);
+  if (!candidates) return false;
+  let content;
+  for (const { row, scopes, contains } of candidates) {
+    const c = row.spec.conditions;
+    if (contains !== undefined) content ??= event.content?.toLowerCase();
+    if (!matchesEvent(c, event, now, contains, content)) continue;
     if (!db.available(event.guild.id, scopes, now)) continue;
     try {
       const needsMember = row.spec.conditions.roles?.length || row.spec.conditions.withoutRoles?.length || row.spec.actions.some(a => a.role);
       const member = needsMember ? await fresh(event.guild, event.user.id) : null;
-      if (!matches(row.spec, event, member, now)) continue;
+      if (c.roles?.length && (!member || !c.roles.some(id => member.roles.cache.has(id)))) continue;
+      if (c.withoutRoles?.length && (!member || c.withoutRoles.some(id => member.roles.cache.has(id)))) continue;
       let actor = await operator(event.guild, row.actor_id);
       for (const channel of [event.channel, event.beforeChannel, event.afterChannel].filter((v, i, a) => v && a.findIndex(x => x?.id === v.id) === i)) await source(event.guild, channel, actor, event.event.startsWith('message') || event.event.startsWith('reaction'));
       await validateReferences(event.guild, actor, row.spec);

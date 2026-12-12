@@ -402,3 +402,21 @@ test('an age-rule owner cannot kick a member above their own role',async t=>{
   assert.equal(await automation.memberAdd(f.caller,f.context),false);
   assert.ok(!f.events.some(e=>e[0]==='kick'));
 });
+
+test('message plans follow direct configuration changes, savepoints and channel moves', async t => {
+  const f = fixture(t);
+  f.message.content = 'example';
+  const run = () => automation.filterMessage(f.message, f.context);
+  f.put('autodelete', 'test', { channel: ids.other, filter: 'all', exemptRoles: [] });
+  assert.equal(await run(), false);
+  f.db.exec('SAVEPOINT edit');
+  f.put('autodelete', 'test', { channel: ids.channel, filter: 'all', exemptRoles: [] });
+  assert.equal(await run(), true);
+  f.db.exec('ROLLBACK TO edit; RELEASE edit');
+  assert.equal(await run(), false);
+  f.put('responder', 'helpdesk', f.response({ trigger: 'EXAMPLE', match: 'contains' }));
+  assert.equal(await automation.textCommand(f.message, f.context), true);
+  f.db.exec('DELETE FROM automation_rules; DELETE FROM automation_cooldowns');
+  assert.equal(await automation.textCommand(f.message, f.context), false);
+  assert.equal(f.events.filter(event => event[0] === 'send').length, 1);
+});

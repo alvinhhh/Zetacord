@@ -1,3 +1,4 @@
+const { statement } = require('../sql');
 const { randomInt } = require('node:crypto');
 const { sample: sampleGiveaway } = require('./giveaway-sampling');
 
@@ -100,12 +101,18 @@ function init(db) {
       next_at INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY(guild_id,giveaway_id)
     ) STRICT;
-    CREATE INDEX IF NOT EXISTS engagement_due ON engagement_giveaways(status, ends_at);
-    CREATE INDEX IF NOT EXISTS engagement_delivery ON engagement_giveaways(delivery_at);
+    CREATE INDEX IF NOT EXISTS engagement_open_due ON engagement_giveaways(guild_id,ends_at) WHERE status='open';
+    CREATE INDEX IF NOT EXISTS engagement_pending_delivery ON engagement_giveaways(guild_id,delivery_at,ends_at)
+      WHERE displayed_version<version;
+    DROP INDEX IF EXISTS engagement_due;
+    DROP INDEX IF EXISTS engagement_delivery;
     CREATE INDEX IF NOT EXISTS engagement_draw_due ON engagement_giveaway_draw_jobs(next_at);
-    CREATE INDEX IF NOT EXISTS engagement_xp_rank ON engagement_members(guild_id, opted_in, xp DESC, user_id);
-    CREATE INDEX IF NOT EXISTS engagement_points_rank ON engagement_members(guild_id, points DESC, user_id);
-    CREATE INDEX IF NOT EXISTS engagement_coins_rank ON engagement_members(guild_id, coins DESC, user_id);
+    CREATE INDEX IF NOT EXISTS engagement_enrolled_rank ON engagement_members(guild_id, xp DESC, user_id) WHERE opted_in=1;
+    CREATE INDEX IF NOT EXISTS engagement_scored_rank ON engagement_members(guild_id, points DESC, user_id) WHERE points>0;
+    CREATE INDEX IF NOT EXISTS engagement_funded_rank ON engagement_members(guild_id, coins DESC, user_id) WHERE coins>0;
+    DROP INDEX IF EXISTS engagement_xp_rank;
+    DROP INDEX IF EXISTS engagement_points_rank;
+    DROP INDEX IF EXISTS engagement_coins_rank;
   `);
 }
 
@@ -131,11 +138,11 @@ function ensureMember(db, guild, user) {
   db.prepare('INSERT OR IGNORE INTO engagement_members(guild_id,user_id) VALUES (?,?)').run(guild, user);
 }
 function member(db, guild, user) {
-  return db.prepare('SELECT * FROM engagement_members WHERE guild_id=? AND user_id=?').get(guild, user) ||
+  return statement(db, 'SELECT * FROM engagement_members WHERE guild_id=? AND user_id=?').get(guild, user) ||
     { guild_id: guild, user_id: user, opted_in: 0, xp: 0, points: 0, coins: 0, daily_at: null, work_at: null };
 }
 function settings(db, guild) {
-  return db.prepare('SELECT * FROM engagement_settings WHERE guild_id=?').get(guild) ||
+  return statement(db, 'SELECT * FROM engagement_settings WHERE guild_id=?').get(guild) ||
     { xp_enabled: 0, xp_amount: 15, xp_cooldown: 60000 };
 }
 function configureXP(db, guild, enabled, amount = 15, cooldown = 60000) {
@@ -154,7 +161,7 @@ function optIn(db, guild, user, enabled) {
   return { enabled };
 }
 function xpRules(db, guild) {
-  return db.prepare('SELECT kind,target_id,excluded,multiplier FROM engagement_xp_rules WHERE guild_id=? ORDER BY kind,target_id').all(guild);
+  return statement(db, 'SELECT kind,target_id,excluded,multiplier FROM engagement_xp_rules WHERE guild_id=? ORDER BY kind,target_id').all(guild);
 }
 function configureXPRule(db, guild, kind, targetId, changes) {
   requireValue(['role', 'channel'].includes(kind) && typeof targetId === 'string' && /^[\w-]{1,24}$/.test(targetId), 'Choose a server role or channel.');
@@ -173,16 +180,21 @@ function configureXPRule(db, guild, kind, targetId, changes) {
   db.prepare('DELETE FROM engagement_voice_sessions WHERE guild_id=?').run(guild);
   return { kind, targetId, excluded: Boolean(excluded), factor: multiplier / 100 };
 }
-function xpPolicy(db, guild, facts = {}) {
-  const rules = xpRules(db, guild);
-  if ((rules.some(row => row.kind === 'role') && !Array.isArray(facts.roles)) ||
-      (rules.some(row => row.kind === 'channel') && !facts.channelId)) return { eligible: false, multiplier: 10000 };
-  const channels = [facts.channelId, facts.parentId].filter(Boolean); const roles = facts.roles || [];
-  const matching = rules.filter(row => (row.kind === 'role' ? roles : channels).includes(row.target_id));
-  if (matching.some(row => row.excluded)) return { eligible: false, multiplier: 10000 };
-  const factors = kind => matching.filter(row => row.kind === kind && row.multiplier !== 100).map(row => row.multiplier);
-  const role = factors('role'); const channel = factors('channel');
-  return { eligible: true, multiplier: (role.length ? Math.max(...role) : 100) * (channel.length ? Math.max(...channel) : 100) };
+function xpPolicy(db, guild, facts = {}, rules = xpRules(db, guild)) {
+  let role = 0, channel = 0;
+  for (const rule of rules) {
+    const isRole = rule.kind === 'role';
+    if (isRole ? !Array.isArray(facts.roles) : !facts.channelId)
+      return { eligible: false, multiplier: 10000 };
+    const matches = isRole ? facts.roles.includes(rule.target_id)
+      : rule.target_id === facts.channelId || rule.target_id === facts.parentId;
+    if (!matches) continue;
+    if (rule.excluded) return { eligible: false, multiplier: 10000 };
+    if (rule.multiplier === 100) continue;
+    if (isRole) role = Math.max(role, rule.multiplier);
+    else channel = Math.max(channel, rule.multiplier);
+  }
+  return { eligible: true, multiplier: (role || 100) * (channel || 100) };
 }
 function adjustXP(db, guild, user, amount) {
   requireValue(integer(amount, -MAX, MAX) && amount !== 0, 'Enter a nonzero whole XP adjustment.');
@@ -194,7 +206,7 @@ function adjustXP(db, guild, user, amount) {
   return { user, amount, xp, level: level(xp), previousLevel: level(current.xp) };
 }
 function voiceSettings(db, guild) {
-  return db.prepare('SELECT enabled,amount FROM engagement_voice_settings WHERE guild_id=?').get(guild) || { enabled: 0, amount: 15 };
+  return statement(db, 'SELECT enabled,amount FROM engagement_voice_settings WHERE guild_id=?').get(guild) || { enabled: 0, amount: 15 };
 }
 function configureVoiceXP(db, guild, enabled, amount = 15) {
   requireValue(typeof enabled === 'boolean' && integer(amount, 1, 100), 'Use 1–100 voice XP per minute and an enabled setting.');
@@ -213,7 +225,7 @@ function earnXP(db, guild, user, now, facts = {}) {
     const amount = Math.floor(config.xp_amount * policy.multiplier / 10000);
     if (!policy.eligible || amount === 0) return null;
     const xp = Math.min(MAX, current.xp + amount);
-    db.prepare('UPDATE engagement_members SET xp=?,last_xp=? WHERE guild_id=? AND user_id=?').run(xp, now, guild, user);
+    statement(db, 'UPDATE engagement_members SET xp=?,last_xp=? WHERE guild_id=? AND user_id=?').run(xp, now, guild, user);
     return { xp, level: level(xp), previousLevel: level(current.xp) };
   });
 }
@@ -224,11 +236,15 @@ function leaders(db, guild, field) {
 }
 function rank(db, guild, user) {
   const current = member(db, guild, user);
-  const position = current.opted_in ? 1 + db.prepare(`SELECT COUNT(*) AS n FROM engagement_members
-    WHERE guild_id=? AND opted_in=1 AND (xp>? OR (xp=? AND user_id<?))`).get(guild, current.xp, current.xp, user).n : null;
+  // Two disjoint index ranges avoid scanning every enrolled member to
+  // rank a single player. Equal scores still use the exact user ID order.
+  const position = current.opted_in ? statement(db, `SELECT 1 +
+    (SELECT COUNT(*) FROM engagement_members WHERE guild_id=? AND opted_in=1 AND xp>?) +
+    (SELECT COUNT(*) FROM engagement_members WHERE guild_id=? AND opted_in=1 AND xp=? AND user_id<?) AS n`)
+    .get(guild, current.xp, guild, current.xp, user).n : null;
   return { ...current, level: level(current.xp), next: 100 * (level(current.xp) + 1) ** 2, position };
 }
-function rewards(db, guild) { return db.prepare('SELECT level,role_id FROM engagement_rewards WHERE guild_id=? ORDER BY level').all(guild); }
+function rewards(db, guild) { return statement(db, 'SELECT level,role_id FROM engagement_rewards WHERE guild_id=? ORDER BY level').all(guild); }
 function reward(db, guild, atLevel, roleId) {
   requireValue(integer(atLevel, 1, 3000), 'Choose a level from 1 to 3000.');
   if (!roleId) { db.prepare('DELETE FROM engagement_rewards WHERE guild_id=? AND level=?').run(guild, atLevel); return { level: atLevel }; }

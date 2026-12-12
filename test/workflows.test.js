@@ -207,3 +207,35 @@ test('partial events cannot match unavailable data, and nonexposed errors omit r
   await dispatch(f.event(), f.context, 2000);
   assert.equal(store(f.db).get(id.guild, 'rule', 'test').last_error, 'Discord action failed (unknown).');
 });
+
+test('irrelevant events make zero role lookups, but each matching event checks fresh roles', async t => {
+  const f = fixture(t);
+  f.put(f.rule({ conditions: { roles: [id.role], contains: 'HeLLo', hasAttachment: false } }));
+  for (let n = 0; n < 100; n++)
+    await dispatch(f.event({ content: 'Ordinary conversation', hasAttachment: false }), f.context, 1000 + n);
+  await dispatch(f.event({ hasAttachment: true }), f.context, 2000);
+  assert.deepEqual(f.events, []);
+  await dispatch(f.event({ hasAttachment: false }), f.context, 3000);
+  assert.equal(sends(f).length, 0);
+  assert.deepEqual(f.events, [['fetch', id.user]]);
+  f.caller.roles.cache.set(id.role, f.role);
+  await dispatch(f.event({ hasAttachment: false }), f.context, 4000);
+  assert.equal(sends(f).length, 1);
+  f.caller.roles.cache.clear();
+  await dispatch(f.event({ hasAttachment: false }), f.context, 40000);
+  assert.equal(sends(f).length, 1);
+});
+
+test('cached rules track changes to event, enablement and removal', async t => {
+  const f = fixture(t);
+  f.put(f.rule({ event: 'message-edit' }));
+  await dispatch(f.event(), f.context, 1);
+  f.put(f.rule());
+  await dispatch(f.event(), f.context, 40000);
+  assert.equal(sends(f).length, 1);
+  f.db.exec('UPDATE server_workflows SET enabled=0');
+  await dispatch(f.event(), f.context, 80000);
+  f.db.exec('DELETE FROM server_workflows');
+  await dispatch(f.event(), f.context, 120000);
+  assert.equal(sends(f).length, 1);
+});

@@ -128,7 +128,6 @@ function init(db) {
     CREATE TABLE IF NOT EXISTS sm_series (guild TEXT NOT NULL, day TEXT NOT NULL, metric TEXT NOT NULL, value REAL NOT NULL,
       PRIMARY KEY(guild,day,metric));
     CREATE TABLE IF NOT EXISTS sm_totals (guild TEXT NOT NULL, metric TEXT NOT NULL, value REAL NOT NULL, PRIMARY KEY(guild,metric));
-    CREATE TABLE IF NOT EXISTS sm_activity_seen (guild TEXT NOT NULL, event TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(guild,event));
     CREATE TABLE IF NOT EXISTS sm_voice_sessions (guild TEXT NOT NULL, member TEXT NOT NULL, channel TEXT NOT NULL,
       started INTEGER NOT NULL, PRIMARY KEY(guild,member));
     CREATE TABLE IF NOT EXISTS sm_milestones (guild TEXT NOT NULL, metric TEXT NOT NULL, threshold INTEGER NOT NULL,
@@ -137,6 +136,42 @@ function init(db) {
     CREATE INDEX IF NOT EXISTS sm_jobs_due ON sm_rolejobs(guild,due);
     CREATE INDEX IF NOT EXISTS sm_feed_due ON sm_feed_queue(guild,due);
   `);
+  initActivitySeen(db);
+}
+
+function initActivitySeen(db) {
+  // BLOB affinity preserves compact INTEGER keys and arbitrary legacy text keys.
+  const table = name => `CREATE TABLE ${name} (guild TEXT NOT NULL, event BLOB NOT NULL,
+    created INTEGER NOT NULL, PRIMARY KEY(guild,event)) WITHOUT ROWID`;
+  const canonical = value => `typeof(${value})='text' AND length(${value}) BETWEEN 25 AND 27
+    AND ${value} GLOB 'message:[1-9]*' AND substr(${value},9) NOT GLOB '*[^0-9]*'
+    AND CAST(CAST(substr(${value},9) AS INTEGER) AS TEXT)=substr(${value},9)`;
+  db.exec('SAVEPOINT sm_activity_schema');
+  try {
+    const columns = db.prepare('PRAGMA table_info(sm_activity_seen)').all();
+    if (!columns.length) db.exec(table('sm_activity_seen'));
+    else if (columns.find(column => column.name === 'event')?.type === 'TEXT') {
+      db.exec(`${table('sm_activity_seen_compact')};
+        INSERT INTO sm_activity_seen_compact SELECT guild,
+          CASE WHEN ${canonical('event')} THEN CAST(substr(event,9) AS INTEGER) ELSE event END, created
+          FROM sm_activity_seen;
+        DROP TABLE sm_activity_seen;
+        ALTER TABLE sm_activity_seen_compact RENAME TO sm_activity_seen;`);
+    }
+    db.exec(`CREATE INDEX IF NOT EXISTS sm_activity_seen_created ON sm_activity_seen(guild,created);
+      CREATE TRIGGER IF NOT EXISTS sm_activity_seen_text BEFORE INSERT ON sm_activity_seen
+      WHEN ${canonical('NEW.event')} AND EXISTS (
+        SELECT 1 FROM sm_activity_seen WHERE guild=NEW.guild AND event=CAST(substr(NEW.event,9) AS INTEGER))
+      BEGIN SELECT RAISE(IGNORE); END;
+      CREATE TRIGGER IF NOT EXISTS sm_activity_seen_integer BEFORE INSERT ON sm_activity_seen
+      WHEN typeof(NEW.event)='integer' AND EXISTS (
+        SELECT 1 FROM sm_activity_seen WHERE guild=NEW.guild AND event='message:'||NEW.event)
+      BEGIN SELECT RAISE(IGNORE); END;
+      RELEASE sm_activity_schema;`);
+  } catch (error) {
+    db.exec('ROLLBACK TO sm_activity_schema; RELEASE sm_activity_schema');
+    throw error;
+  }
 }
 
 module.exports = { P, ChannelType, serial, fail, scoped, has, me, staff, reply, publicChannel, targetChannel,

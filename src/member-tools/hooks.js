@@ -3,6 +3,110 @@ const { PermissionFlagsBits: P, ChannelType, EmbedBuilder } = require('discord.j
 const { init, runtime, locked, cooldown, home, quiet } = require('./store');
 const { freshChannel, freshMember, has, publicText, canRead, staffDestination } = require('./access');
 const { clean, clip, relative, when } = require('../engagement/display');
+const { statement, revision } = require('../sql');
+
+const highlightSnapshots = new WeakMap();
+const highlightSql = 'SELECT user_id,keyword FROM mt_highlights WHERE guild_id=?';
+
+const matchOrder = entry => entry.recipients[entry.index].order;
+function insertMatch(heap, recipients) {
+  const entry = { recipients, index: 0 };
+  let at = heap.length;
+  heap.push(entry);
+  while (at > 0) {
+    const parent = (at - 1) >> 1;
+    if (matchOrder(heap[parent]) <= matchOrder(entry)) break;
+    heap[at] = heap[parent];
+    at = parent;
+  }
+  heap[at] = entry;
+}
+
+function takeMatch(heap) {
+  const first = heap[0], row = first.recipients[first.index++];
+  if (first.index === first.recipients.length) {
+    const last = heap.pop();
+    if (heap.length) heap[0] = last;
+  }
+  if (!heap.length) return row;
+  const entry = heap[0];
+  let at = 0;
+  while (at * 2 + 1 < heap.length) {
+    let child = at * 2 + 1;
+    if (child + 1 < heap.length && matchOrder(heap[child + 1]) < matchOrder(heap[child])) child++;
+    if (matchOrder(entry) <= matchOrder(heap[child])) break;
+    heap[at] = heap[child];
+    at = child;
+  }
+  heap[at] = entry;
+  return row;
+}
+
+function highlightUsers(db, guildId, authorId, content) {
+  const tag = revision(db, 'mt_highlights');
+  let state = highlightSnapshots.get(db);
+  if (!state || state.guildId !== guildId || state.tag !== tag) {
+    const rows = statement(db, `${highlightSql} LIMIT 50001`).all(guildId);
+    const units = rows.reduce((total, row) => typeof row.user_id === 'string' && typeof row.keyword === 'string'
+      ? total + row.user_id.length + row.keyword.length : Infinity, 0);
+    // Bound retained state even for imported databases with unusually large keywords.
+    const cacheable = rows.length <= 50000 && units <= 4 * 1024 * 1024;
+    state = { guildId, tag, buckets: cacheable ? new Map() : null,
+      query: cacheable ? null : db.prepare(highlightSql) };
+    if (cacheable) {
+      const patterns = new Map();
+      for (let order = 0; order < rows.length; order++) {
+        const row = rows[order];
+        let pattern = patterns.get(row.keyword);
+        if (!pattern) {
+          pattern = { keyword: row.keyword, recipients: [] };
+          patterns.set(row.keyword, pattern);
+          // A short suffix also separates subscriptions with shared
+          // prefixes such as project names, ticket IDs and release tags.
+          const suffix = row.keyword.slice(-3);
+          if (!state.buckets.has(suffix)) state.buckets.set(suffix, []);
+          state.buckets.get(suffix).push(pattern);
+        }
+        pattern.recipients.push({ id: row.user_id, order });
+      }
+    }
+    highlightSnapshots.set(db, state);
+  }
+  // Stream larger sets without dropping keywords or changing the recipient cap.
+  if (!state.buckets) {
+    const users = new Set();
+    for (const row of state.query.iterate(guildId)) {
+      if (row.user_id !== authorId && content.includes(row.keyword)) users.add(row.user_id);
+      if (users.size === 20) break;
+    }
+    return users;
+  }
+  if (!state.buckets.size) return [];
+  // Look up literal UTF-16 fragments without normalizing or splitting
+  // surrogate pairs differently from String.includes. Visit a bucket once.
+  const visited = new Set();
+  const matches = [];
+  function visit(key) {
+    const bucket = state.buckets.get(key);
+    if (!bucket || visited.has(bucket)) return;
+    visited.add(bucket);
+    for (const pattern of bucket) {
+      if (content.includes(pattern.keyword)) insertMatch(matches, pattern.recipients);
+    }
+  }
+  visit('');
+  for (let n = 0; n < content.length && visited.size < state.buckets.size; n++) {
+    visit(content[n]);
+    if (n >= 1) visit(content.slice(n - 1, n + 1));
+    if (n >= 2) visit(content.slice(n - 2, n + 1));
+  }
+  const users = new Set();
+  while (matches.length && users.size < 20) {
+    const { id } = takeMatch(matches);
+    if (id !== authorId) users.add(id);
+  }
+  return users;
+}
 
 const messageUrl = (guildId, channelId, id) => `https://discord.com/channels/${guildId}/${channelId}/${id}`;
 
@@ -11,12 +115,13 @@ async function message(m, context) {
   const { db } = context;
   init(db);
   const now = Date.now();
-  const wasAway = db.prepare('DELETE FROM mt_afk WHERE guild_id=? AND user_id=?').run(m.guildId, m.author.id).changes;
+  const wasAway = statement(db, 'SELECT 1 FROM mt_afk WHERE guild_id=? AND user_id=?').get(m.guildId, m.author.id)
+    && statement(db, 'DELETE FROM mt_afk WHERE guild_id=? AND user_id=?').run(m.guildId, m.author.id).changes;
   const notes = [];
   if (wasAway) notes.push('Your away status was cleared.');
   for (const id of [...(m.mentions?.users?.keys() || [])].slice(0, 5)) {
     if (id === m.author.id) continue;
-    const away = db.prepare('SELECT reason,since_ms FROM mt_afk WHERE guild_id=? AND user_id=?').get(m.guildId, id);
+    const away = statement(db, 'SELECT reason,since_ms FROM mt_afk WHERE guild_id=? AND user_id=?').get(m.guildId, id);
     if (away && cooldown(db, `afk:${m.guildId}:${m.channelId}:${id}`, now, 60000)) {
       const reason = away.reason === 'Away' ? '' : ` · ${clean(away.reason, 300)}`;
       notes.push(`<@${id}> · **Away** since ${relative(away.since_ms)}${reason}`);
@@ -27,8 +132,7 @@ async function message(m, context) {
   }
   if (!m.content) return;
   const content = m.content.toLocaleLowerCase('en-US');
-  const candidates = db.prepare('SELECT user_id,keyword FROM mt_highlights WHERE guild_id=? AND user_id<>?').all(m.guildId, m.author.id);
-  const users = [...new Set(candidates.filter(r => content.includes(r.keyword)).map(r => r.user_id))].slice(0, 20);
+  const users = highlightUsers(db, m.guildId, m.author.id, content);
   for (const id of users) {
     if (!cooldown(db, `highlight:${m.guildId}:${id}`, now, 60000)) continue;
     // Fetch again for each recipient, immediately before sending. Never copy the source text.
@@ -36,7 +140,7 @@ async function message(m, context) {
     const member = await freshMember(m.guild, id);
     if (!channel || !member || member.user.bot || !await canRead(channel, member)) continue;
     // A concurrent /highlight clear must withdraw consent even while permission requests are in flight.
-    const active = db.prepare('SELECT keyword FROM mt_highlights WHERE guild_id=? AND user_id=?').all(m.guildId, id);
+    const active = statement(db, 'SELECT keyword FROM mt_highlights WHERE guild_id=? AND user_id=?').all(m.guildId, id);
     if (!active.some(r => content.includes(r.keyword))) continue;
     try {
       await member.user.send({ content: `**Keyword alert** · <${messageUrl(m.guildId, m.channelId, m.id)}>`, allowedMentions: quiet });

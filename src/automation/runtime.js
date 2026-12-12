@@ -5,6 +5,18 @@ const { P, fail, home, has, fresh, operator, bot, target, noMentions, render, ma
 const { reserved } = require('./prefix');
 const { assertTarget } = require('../moderation/core');
 const ticking = new WeakSet();
+const { snapshot } = require('../sql');
+const filters = snapshot('automation_rules', (db, guild) => {
+  const channels = new Map();
+  for (const row of store(db).list(guild, 'autodelete')) {
+    const id = row.data.channel;
+    if (!channels.has(id)) channels.set(id, []);
+    channels.get(id).push(row);
+  }
+  return channels;
+});
+const responders = snapshot('automation_rules', (db, guild) =>
+  store(db).list(guild, 'responder').map(row => ({ row, trigger: row.data.trigger.toLowerCase() })));
 
 async function sendResponse(row, m, context, args = '', now = Date.now()) {
   const db = store(context.db), { data } = row;
@@ -25,9 +37,12 @@ async function sendResponse(row, m, context, args = '', now = Date.now()) {
 
 async function filterMessage(m, context) {
   if (!home(m.guild, context) || !m.author || m.author.bot || m.webhookId || m.system) return false;
+  if (m.pinned) return false;
   const db = store(context.db), now = Date.now();
-  for (const row of db.list(m.guild.id, 'autodelete')) {
-    if (row.data.channel !== m.channelId || m.pinned || !matches(row.data.filter, m, row.data.text)) continue;
+  const rows = filters(context.db, m.guild.id).get(m.channelId);
+  if (!rows) return false;
+  for (const row of rows) {
+    if (!matches(row.data.filter, m, row.data.text)) continue;
     try {
       const member = await fresh(m.guild, m.author.id);
       if (has(member, P.ManageMessages) || row.data.exemptRoles.some(id => member.roles.cache.has(id))) continue;
@@ -53,9 +68,11 @@ async function textCommand(m, context) {
     const row = db.get(m.guild.id, 'custom', key);
     if (row) return sendResponse(row, m, context, words.slice(key.length).trim(), now);
   }
-  for (const row of db.list(m.guild.id, 'responder')) {
+  const rules = responders(context.db, m.guild.id);
+  if (!rules.length) return false;
+  const input = content.toLowerCase();
+  for (const { row, trigger } of rules) {
     if (row.data.channel && row.data.channel !== m.channelId) continue;
-    const input = content.toLowerCase(), trigger = row.data.trigger.toLowerCase();
     const hit = row.data.match === 'contains' ? input.includes(trigger)
       : row.data.match === 'starts-with' ? input.startsWith(trigger) : input === trigger;
     if (hit && await sendResponse(row, m, context, '', now)) return true;
